@@ -12,8 +12,10 @@
       folder (e.g. per seed) and pooled: a repeat set by the cell geometry appears only at
       some phases, with its angle's sign flipping half a period apart.
 
-Fields (--field): txx, tyy, txy (stress fluctuation delta tau / G), N1 (delta(tau_xx - tau_yy)/G),
-stretch (delta lambda). In the runs examined so far the structure is in the orientation
+Fields (--field): any field of fields_kr.FIELDS: txx, tyy, txy (stress fluctuation
+delta tau / G), N1 (delta(tau_xx - tau_yy)/G), stretch (delta lambda), and the frame-invariant
+aniso, order, misalign_sin, power_base, power_flow, power_self, wi (see fields_kr). In the
+runs examined so far the structure is in the orientation
 (stress) field, while the chain stretch follows it with a much smaller amplitude.
 
 Length scales: for each saved frame in the strain window, the autocorrelation C(delta xi) of
@@ -78,13 +80,9 @@ import numpy as np
 from matplotlib.colors import TwoSlopeNorm
 from scipy import ndimage
 
-from fourier_kr import (
-    frame_power,
-    load_frames,
-    mode_wavevectors,
-    parse_window,
-    stretch_field,
-)
+from fields_kr import FIELDS as FIELD_INFO
+from fields_kr import field_frames, load_frames  # noqa: F401 (re-exported)
+from fourier_kr import frame_power, mode_wavevectors, parse_window
 from kr_solver import EPS_P, kr_lattice
 from viz_common import (
     DIVERGING,
@@ -99,22 +97,8 @@ from viz_common import (
 )
 from viz_sweep import case_params, load_sweep, param_text, style_plot, wrap
 
-FIELDS = ("txx", "tyy", "txy", "N1", "stretch")
+FIELDS = tuple(FIELD_INFO)  # kept as a tuple for prl_spectrum and the CLI
 HALF = EPS_P / 2
-
-
-# --- fields -------------------------------------------------------------------------------
-def field_frames(frames, p, name):
-    """The chosen fluctuation field, one lattice-grid array per frame (zero mean)."""
-    dC = frames["dC"]
-    if name == "stretch":
-        lam = stretch_field(frames, p)
-        f = lam - lam.mean(axis=(1, 2), keepdims=True)
-    elif name == "N1":
-        f = (dC[:, 0] - dC[:, 2]).astype(float)
-    else:
-        f = dC[:, {"txx": 0, "txy": 1, "tyy": 2}[name]].astype(float)
-    return f - f.mean(axis=(1, 2), keepdims=True)
 
 
 # --- autocorrelation ----------------------------------------------------------------------

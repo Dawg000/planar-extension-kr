@@ -69,16 +69,30 @@ def numerics_of(spec, edge):
     return sum((["--" + k.replace("_", "-"), f"{src[k]:g}"] for k in keys if src.get(k) is not None), [])
 
 
-def check_source(spec):
-    """Refuse to continue from a run that stopped on a numerical failure."""
-    folder, case = spec.split(":")[0], int(spec.split(":")[1])
-    path = os.path.join(folder, "results.csv")
-    if os.path.exists(path):
-        import csv
+def run_status(folder, case=0):
+    """Status of a case in a finished run, or None if the run has no result for it yet."""
+    import csv
 
-        for row in csv.DictReader(open(path)):
-            if int(row["case"]) == case and str(row["status"]).startswith(BAD):
-                raise SystemExit(f"{spec} ended as {row['status']}: not a state to continue from")
+    path = os.path.join(folder, "results.csv")
+    if not os.path.exists(path):
+        return None
+    for row in csv.DictReader(open(path)):
+        if int(row["case"]) == case:
+            return str(row["status"])
+    return None
+
+
+def check_source(spec):
+    """Refuse to continue from a run that is unfinished, has no saved state, or stopped on a
+    failure."""
+    folder, case = spec.split(":")[0], int(spec.split(":")[1])
+    status = run_status(folder, case)
+    if status is None:
+        raise SystemExit(f"{spec} has no result yet (still running?): wait for it to finish")
+    if status.startswith(BAD):
+        raise SystemExit(f"{spec} ended as {status}: not a state to continue from")
+    if not os.path.exists(os.path.join(folder, "fields", f"case_{case:04d}.npz")):
+        raise SystemExit(f"{spec} has no saved fields (run it with --save-fields)")
 
 
 def run(args):
@@ -107,7 +121,16 @@ def run(args):
         if sat_prev:
             check_source(sat_prev)
             d = os.path.join(args.out, "sat_" + tag(args.param, v))
-            if os.path.exists(os.path.join(d, "results.csv")):
+            status = run_status(d)
+            if status is not None and status.startswith(BAD):
+                moved = d.rstrip("/") + ".failed"
+                n = 1
+                while os.path.exists(moved):
+                    moved, n = f"{d.rstrip('/')}.failed{n}", n + 1
+                os.rename(d, moved)  # keep the failed run for inspection; rerun this value
+                print(f"{d} ended as {status}: moved to {moved} and running again")
+                status = None
+            if status is not None:
                 print(f"{d}: done, skipped")
             else:
                 cmd = [sys.executable, os.path.join(HERE, "sweep_kr.py"), "--model", args.model, *sets, *pv,
@@ -130,7 +153,8 @@ def collect(folders):
     found = []
     for f in folders:
         cands = [f] if os.path.exists(os.path.join(f, "config.json")) else sorted(glob.glob(os.path.join(f, "*", "")))
-        found += [c.rstrip("/") for c in cands if os.path.exists(os.path.join(c, "config.json"))]
+        found += [c.rstrip("/") for c in cands if os.path.exists(os.path.join(c, "config.json"))
+                  and ".failed" not in os.path.basename(c.rstrip("/"))]
     return found
 
 

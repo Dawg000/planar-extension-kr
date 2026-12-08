@@ -24,7 +24,11 @@ How it works (bisection edge tracking, Itano & Toh 2001; Skufca, Yorke & Eckhard
      round) until the two ends differ by less than --tol relative to the size of the
      fluctuation. Classification: run the state until rms(C - <C>) passes --grow-level x
      |C_base| (grew) or falls below --decay-frac x its own running peak (decayed), for at
-     most --max-strain (undecided).
+     most --max-strain (undecided). The grow level must sit well above the edge state and
+     below the saturated state: near the end of the structured branch the edge state grows
+     towards it (rms 0.1-0.2 at Z = 50), so raise --grow-level there (0.1 gives about 0.35).
+     If the followed trajectory collapses to the homogeneous state, the run stops with that
+     message.
   3. Evolve the bracketing pair together. Their distance grows at the rate of the edge's
      unstable direction; once it exceeds --sep (relative), go back to step 2 from the
      current pair. Steps 2-3 repeat until --strain of edge trajectory has been followed.
@@ -327,7 +331,8 @@ def main():
                 hist["sep"].append(d)
                 ts.append(sl.t * p.eps_dot)
                 ds.append(d)
-                if d > args.sep or sl.t * p.eps_dot >= args.strain or not np.isfinite(d):
+                collapsed = hist["rms"][-1] < 1e-3 * hist["rms"][0]
+                if d > args.sep or sl.t * p.eps_dot >= args.strain or not np.isfinite(d) or collapsed:
                     break
             rate = np.polyfit(ts, np.log(ds), 1)[0] if len(ts) >= 3 else np.nan
             row.update(edge_rms=float(np.median(hist["rms"][-len(ts):])), sep_rate=float(rate),
@@ -338,6 +343,14 @@ def main():
                 f"separation rate {rate:+.2f}/strain over {row['strain_followed']:.2f}, "
                 f"{n} classifications, {row['wall_s']:.0f} s")
             save()
+            if collapsed:
+                raise SystemExit(
+                    "edge trajectory collapsed to the homogeneous state (rms fell below 1e-3 of its start): "
+                    "the 'grew' runs only crossed --grow-level transiently, so the bracket was not on the "
+                    f"edge. Either the grow level ({grow:.3g} in rms) is below the edge state: raise "
+                    "--grow-level towards the saturated state's rms and start a new --out; or there is no "
+                    "saturated state to grow to here (past the end of the structured branch), in which "
+                    "case no edge exists. Check with a saturated run at the same parameters")
     log(f"done: edge trajectory followed to strain {lo['t'] * p.eps_dot:.2f}")
 
 

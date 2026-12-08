@@ -50,6 +50,14 @@ RC = {
 
 def use():
     plt.rcParams.update(RC)
+    if os.environ.get("PRL_FONT") == "tex":
+        plt.rcParams.update(
+            {
+                "text.usetex": True,
+                "font.family": "serif",
+                "font.serif": ["Computer Modern Roman"],
+            }
+        )
 
 
 def width(text):
@@ -62,7 +70,7 @@ def save(fig, path):
     root, ext = os.path.splitext(path)
     ext = ext or ".pdf"
     os.makedirs(os.path.dirname(os.path.abspath(root)), exist_ok=True)
-    fig.savefig(root + ext, dpi=RASTER_DPI)
+    fig.savefig(root + ext, dpi=RASTER_DPI, bbox_inches="tight", pad_inches=0.02)
     if ext != ".png":
-        fig.savefig(root + ".png", dpi=300)
+        fig.savefig(root + ".png", dpi=300, bbox_inches="tight", pad_inches=0.02)
     print("wrote", root + ext)

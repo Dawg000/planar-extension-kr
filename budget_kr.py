@@ -142,7 +142,7 @@ def main():
                               sum=total[i], check=check[i]))
 
         wd, wr = p.eps_dot * p.lam, p.eps_dot * p.tau_R
-        print(f"\ncase {c}: Wi_d = {wd:.3g}, Wi_R = {wr:.3g}, amp = {rows[c]['amp']:g}, "
+        print(f"\ncase {c}: Wi_d = {wd:.3g}, Wi_R = {wr:.3g}, amp = {rows[c].get('amp', float('nan')):g}, "
               f"status {rows[c]['status']}; rms {rms[0]:.2g} -> peak {rms.max():.2g} at strain "
               f"{s[np.argmax(rms)]:.2f}")
         ok = np.isfinite(check)
@@ -169,7 +169,7 @@ def main():
         a0.plot(s, rms / rms[0], color=INK, lw=1.4)
         a0.set_yscale("log")
         a0.set_ylabel("rms / rms(0)", color=INK2, fontsize=8)
-        a0.set_title(f"case {c}: Wi_d {wd:.3g}, Wi_R {wr:.3g}, amp {rows[c]['amp']:g}",
+        a0.set_title(f"case {c}: Wi_d {wd:.3g}, Wi_R {wr:.3g}, amp {rows[c].get('amp', float('nan')):g}",
                      color=INK, fontsize=9, loc="left")
         a0.axvline(s[k_end], color=MUTED, ls=":", lw=1)
         a1.axvline(s[k_end], color=MUTED, ls=":", lw=1)

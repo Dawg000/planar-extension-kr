@@ -18,17 +18,16 @@ import argparse
 import math
 import os
 
-import numpy as np
-
-import prl_style
-from fourier_kr import load_frames, stretch_field
-from flowtype_kr import frame_fields, streamline_field
-from viz_common import DIVERGING, INK, TiledField, cell_outline
-from viz_sweep import case_params, load_sweep
-
 import matplotlib.pyplot as plt
+import numpy as np
 from matplotlib.colors import Normalize
 from matplotlib.ticker import FuncFormatter, MultipleLocator
+
+import prl_style
+from flowtype_kr import frame_fields, streamline_field
+from fourier_kr import load_frames, stretch_field
+from viz_common import DIVERGING, INK, TiledField, cell_outline
+from viz_sweep import case_params, load_sweep
 
 
 def main(argv=None):
@@ -90,8 +89,14 @@ def main(argv=None):
         )
         lw = np.asarray(lw) * 0.7 if np.ndim(lw) else lw * 0.7
         ax.contour(
-            X, Y, Z, levels=lv, colors=INK, linewidths=lw,
-            negative_linestyles=neg, zorder=2,
+            X,
+            Y,
+            Z,
+            levels=lv,
+            colors=INK,
+            linewidths=lw,
+            negative_linestyles=neg,
+            zorder=2,
         )
     ax.set_aspect("equal")
     ax.set_xlim(-w, w)
@@ -100,15 +105,21 @@ def main(argv=None):
     for a in (ax.xaxis, ax.yaxis):
         a.set_major_locator(MultipleLocator(0.5 * L))
         a.set_major_formatter(unit)
-    ax.set_xlabel(r"$x/L$", labelpad=1)
-    ax.set_ylabel(r"$y/L$", labelpad=1)
+    ax.set_xlabel(r"$x/H$", labelpad=1)
+    ax.set_ylabel(r"$y/H$", labelpad=1)
     ax.text(
-        0.03, 0.96, rf"$\varepsilon = {fr['strain'][f]:.2f}$", transform=ax.transAxes,
-        va="top", ha="left", fontsize=7,
-        bbox=dict(fc="white", ec="none", alpha=0.8, pad=1.0), zorder=4,
+        0.03,
+        0.96,
+        rf"$\varepsilon_H = {fr['strain'][f]:.2f}$",
+        transform=ax.transAxes,
+        va="top",
+        ha="left",
+        fontsize=7,
+        bbox=dict(fc="white", ec="none", alpha=0.8, pad=1.0),
+        zorder=4,
     )
     cb = fig.colorbar(plt.cm.ScalarMappable(norm=norm, cmap=DIVERGING), cax=cax)
-    cb.set_label(r"$\delta\lambda$", labelpad=2)
+    cb.set_label(r"$\delta \lambda$", labelpad=2)
     cb.ax.tick_params(direction="in", length=2, width=0.4)
     cb.outline.set_linewidth(0.6)
     cb.ax.yaxis.set_major_formatter(
@@ -116,7 +127,8 @@ def main(argv=None):
     )
 
     out = args.out or os.path.join(
-        args.folder, "figures",
+        args.folder,
+        "figures",
         f"prl_flow_case_{args.case:04d}_strain_{fr['strain'][f]:.2f}.pdf",
     )
     prl_style.save(fig, out)

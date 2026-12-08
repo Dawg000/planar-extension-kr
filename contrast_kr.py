@@ -145,7 +145,7 @@ def main():
                 sur_hist[v] += np.histogram((sx - x.mean()) / x.std(), bins)[0]
         wd, wr = p.eps_dot * p.lam, p.eps_dot * p.tau_R
         name = f"{os.path.basename(folder.rstrip('/'))}:{c}"
-        print(f"\n{name}  (Wi_d {wd:.3g}, Wi_R {wr:.3g}, amp {rws[c]['amp']:g}); saturated from strain "
+        print(f"\n{name}  (Wi_d {wd:.3g}, Wi_R {wr:.3g}, amp {rws[c].get('amp', float('nan')):g}); saturated from strain "
               f"{s_sat:.2f}, window {fr['strain'][sel[0]]:.2f}-{fr['strain'][sel[-1]]:.2f} "
               f"({len(sel)} frames), rms(C - <C>) {np.median(rms[sel]):.3g}")
         print(f"  {'variable':9s} {'mean':>9s} {'sd':>9s} {'sd/mean':>8s} {'1%':>9s} {'99%':>9s} "
@@ -158,7 +158,7 @@ def main():
             print(f"  {v:9s} {m['mean']:9.4g} {m['sd']:9.3g} {rel:8.3g} {m['p1']:9.4g} {m['p99']:9.4g} "
                   f"{m['skew']:+6.2f} {m['kurt']:+6.2f} {m['bc']:5.2f} | {pf['bc']:15.2f} {pf['sbc']:5.2f} "
                   f"{pf['kurt']:+6.2f} {pf['skurt']:+6.2f}")
-            rows.append(dict(case=name, Wi_d=wd, Wi_R=wr, amp=rws[c]["amp"], variable=v, **m,
+            rows.append(dict(case=name, Wi_d=wd, Wi_R=wr, amp=rws[c].get("amp", float("nan")), variable=v, **m,
                              rel_sd=rel, bc_frame=pf["bc"], bc_surrogate=pf["sbc"],
                              kurt_frame=pf["kurt"], kurt_surrogate=pf["skurt"]))
             z = (x - m["mean"]) / m["sd"]

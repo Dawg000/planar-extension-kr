@@ -62,6 +62,25 @@ Safety for long sweeps:
   --resume    continue an interrupted sweep in the same --out: finished cases are skipped,
               cases that ended in an error are rerun. Without --resume an existing
               results.csv is never overwritten.
+Decay: a case stops as stable_decayed when its rms falls to roundoff (1e-12 |C_base|, or
+1e-4 of the initial rms for very small initial noise, floored at 1e-14 |C_base|), or, with
+--decay-stop F, once it falls below F times the initial rms (saves time in threshold
+searches; a case that would later re-grow from that level is then missed).
+
+Initial state: by default the homogeneous steady state plus the initial noise (--amp).
+  --init-from FOLDER:CASE[:FRAME]  start from a saved field (FOLDER/fields/case_CASE.npz,
+              from a run with --save-fields): frame FRAME, or by default the last frame
+              saved at a KR period boundary. The frame must be at a period boundary (where
+              the lattice is the starting lattice) and the grid size N must match;
+              L_max = 0 only. Physical parameters may differ from the saved run.
+  --init-scale X   multiply the saved fluctuation C - <C> by X (default 1)
+  --init-mean {saved,base}   put the (scaled) fluctuation on the saved cell average
+              (default; with X = 1 this continues the saved run) or on the homogeneous
+              steady state of the new parameters (a perturbation shape on the base flow)
+  --init-rest      start from rest, C = I (start-up of the extension at t = 0) instead of
+              the steady state
+  The initial noise (--amp) is added on top in every case; use --amp 0 for none.
+
 A case that raises an error is recorded as status "error: ..." (traceback in errors/)
 and the sweep continues.
 
@@ -98,6 +117,7 @@ from scipy.integrate import solve_ivp
 from kr_solver import (
     MODELS,
     XX,
+    XY,
     YY,
     ZZ,
     KRSolver,
@@ -152,6 +172,13 @@ CONFIG_KEYS = (
     "out",
     "schedule",
     "remaps_per_stage",
+    "decay_stop",
+    "noise_space",
+    "init_from",
+    "init_scale",
+    "init_mean",
+    "init_rest",
+    "init_mode",
 )
 UNSCHEDULABLE = ("model", "N", "Lbox", "kr_lattice", "log_conformation", "amp")
 
@@ -242,11 +269,12 @@ def linear_rate(p, C0, n_dir=36):
 
 def advective_cfl(s):
     """max|v| * k_max * dt for the current state (RK3 is unstable above about 1.7)."""
-    S = np.fft.ifft2(s.Ch).real
+    xp = s.xp
+    S = xp.fft.ifft2(s.Ch).real
     kx, ky = s.wavevectors(s.tau)
     vxh, vyh = s.velocity_hat(s.stress_hat(S, s.Ch), kx, ky)
-    vmax = np.sqrt(np.fft.ifft2(vxh).real ** 2 + np.fft.ifft2(vyh).real ** 2).max()
-    return float(vmax * np.sqrt(kx**2 + ky**2)[s.keep].max() * s.dt)
+    vmax = xp.sqrt(xp.fft.ifft2(vxh).real ** 2 + xp.fft.ifft2(vyh).real ** 2).max()
+    return float(vmax * xp.sqrt(kx**2 + ky**2)[s.keep].max() * s.dt)
 
 
 def case_params(pdict):
@@ -349,6 +377,13 @@ def noise_length(p, kind):
     return math.sqrt(p.D / p.eps_dot) if kind == "extension" else math.sqrt(p.D * p.lam)
 
 
+def decay_floor(scale, r0):
+    """rms below which a fluctuation counts as decayed to roundoff: 1e-12 |C_base|, or
+    1e-4 of the initial rms r0 if that is lower (so a run seeded with tiny noise is not
+    stopped at once), but never below 1e-14 |C_base|, near double-precision roundoff."""
+    return max(min(1e-12 * scale, 1e-4 * r0), 1e-14 * scale)
+
+
 def fluctuation_rms(s):
     C = s.C()[:3]
     return float(np.sqrt(np.mean((C - C.mean(axis=(1, 2), keepdims=True)) ** 2)))
@@ -393,6 +428,65 @@ def snapshot(s):
     return (C - mean[:, None, None]).astype(np.float32), s.lattice(), s.t, mean
 
 
+def load_init(spec):
+    """(fluctuation C - <C>, cell average, lattice, all lattices, frame index) of a saved
+    frame. spec = FOLDER:CASE[:FRAME]; without FRAME, the last frame whose lattice equals
+    the first saved frame's (a KR period boundary)."""
+    parts = spec.split(":")
+    if len(parts) not in (2, 3):
+        raise ValueError(f"--init-from {spec!r}: expected FOLDER:CASE[:FRAME]")
+    folder, case = parts[0], int(parts[1])
+    path = os.path.join(folder, "fields", f"case_{case:04d}.npz")
+    with np.load(path) as d:
+        A = d["lattice"]
+        if len(parts) == 3:
+            f = int(parts[2]) % len(A)
+        else:
+            ok = np.where(np.all(np.isclose(A, A[0], rtol=0, atol=1e-9), axis=(1, 2)))[0]
+            f = int(ok[-1])
+        return d["dC"][f].astype(float), d["mean"][f].astype(float), A[f], A, f
+
+
+def initial_state(p, C0, cfg):
+    """(C on the grid, lattice the field was saved on or None) for the start of a case."""
+    N = p.N
+    if cfg.get("init_rest"):
+        C = np.zeros((4, N, N))
+        C[XX] = C[YY] = C[ZZ] = 1.0
+        return C, None
+    if not cfg.get("init_from"):
+        return np.broadcast_to(C0[:, None, None], (4, N, N)).copy(), None
+    if p.L_max:
+        raise ValueError("--init-from needs L_max = 0 (saved fields are tau/G, not C)")
+    dC, mean, A, _, f = load_init(cfg["init_from"])
+    if dC.shape[-1] != N:
+        raise ValueError(f"--init-from: saved field is N = {dC.shape[-1]}, this case has N = {N}")
+    base = C0 if cfg.get("init_mean") == "base" else mean
+    C = base[:, None, None] + (cfg.get("init_scale") or 1.0) * dC
+    return C, A
+
+
+def check_initial(C, A_saved, s, cfg):
+    """The loaded field must sit on the solver's starting lattice, and in log mode C must be
+    positive definite (log C is undefined otherwise; non-log runs tolerate small
+    non-positive regions, and saved non-log states can contain them)."""
+    if A_saved is not None and not np.allclose(A_saved, s.lattice(), rtol=0, atol=1e-9):
+        A_all = load_init(cfg["init_from"])[3]
+        ok = np.where(np.all(np.isclose(A_all, s.lattice(), rtol=0, atol=1e-9), axis=(1, 2)))[0]
+        raise ValueError(
+            f"--init-from {cfg['init_from']}: that frame is not at a KR period boundary of this "
+            f"run's lattice (frames that are: {ok[:3].tolist()}...{ok[-3:].tolist()})"
+            if len(ok) else f"--init-from {cfg['init_from']}: no saved frame matches this run's "
+            "lattice (different kr_lattice or Lbox?)")
+    if not s.p.log_conformation:
+        return
+    tr = C[XX] + C[YY]
+    det = C[XX] * C[YY] - C[XY] ** 2
+    if not (np.all(det > 0) and np.all(tr > 0) and np.all(C[ZZ] > 0)):
+        raise ValueError("initial state is not positive definite, so log C is undefined "
+                         "(lower --init-scale, or start from a log-conformation run)")
+
+
 def save_frames(path, frames, p):
     dC, A, t, mean = zip(*frames)
     np.savez_compressed(
@@ -435,14 +529,25 @@ def run_case(job):
     S0 = stress_conformation(C0, p)
     row["N1_base"] = p.G * (S0[XX] - S0[YY])
     steps = plan["steps"]
-    s = KRSolver(p, steps)
-    s.set_C(np.broadcast_to(C0[:, None, None], (4, p.N, p.N)).copy())
-    s.perturb(
-        pdict.get("amp", cfg["amp"]),
-        nmax=cfg["nmax"],
-        seed=cfg["seed"],
-        smooth_length=noise_length(p, cfg["noise_length"]),
-    )
+    s = KRSolver(p, steps, gpu=cfg.get("gpu", False))
+    C_init, A_saved = initial_state(p, C0, cfg)
+    check_initial(C_init, A_saved, s, cfg)
+    s.set_C(C_init)
+    if cfg.get("init_mode"):  # one lattice mode, shaped as its optimal linear perturbation
+        from kelvin_kr import add_mode_perturbation
+
+        info = add_mode_perturbation(s, pdict.get("amp", cfg["amp"]), cfg["init_mode"])
+        os.makedirs(os.path.join(cfg["out"], "init_mode"), exist_ok=True)
+        with open(os.path.join(cfg["out"], "init_mode", f"case_{idx:04d}.json"), "w") as f:
+            json.dump(info, f, indent=2)
+    else:
+        s.perturb(
+            pdict.get("amp", cfg["amp"]),
+            nmax=cfg["nmax"],
+            seed=cfg["seed"],
+            smooth_length=noise_length(p, cfg["noise_length"]),
+            in_C=cfg.get("noise_space") == "C",
+        )
 
     periods = periods_per_stage(cfg, s.lat.eps_p)
 
@@ -494,7 +599,10 @@ def run_case(job):
                 break
             # with a schedule every stage runs in full: a later stage can still amplify
             # what is left, and the decay test is applied once at the end
-            if r < 1e-12 * scale and not cfg["schedule"]:
+            if not cfg["schedule"] and (
+                r < decay_floor(scale, rs[0])
+                or (cfg.get("decay_stop") and r < cfg["decay_stop"] * rs[0])
+            ):
                 status = "stable_decayed"
                 break
         if status is not None:
@@ -511,6 +619,9 @@ def run_case(job):
             os.path.join(cfg["out"], "fields", f"case_{idx:04d}.npz"), frames, p
         )
     good = np.isfinite(rs)
+    if not good.any():  # not a single finite sample (e.g. a non-finite initial state)
+        row.update(status="blew_up", runtime_s=round(time.time() - start, 1))
+        return row, None
     ts, rs, vs, txx, stage_of = (np.array(a)[good] for a in (ts, rs, vs, txx, stage_of))
 
     def stage_fit(y, i):
@@ -520,7 +631,7 @@ def run_case(job):
 
     last = int(stage_of[-1])
     sigma = stage_fit(rs, last)
-    if status is None and cfg["schedule"] and rs[-1] < 1e-12 * scale:
+    if status is None and cfg["schedule"] and rs[-1] < decay_floor(scale, rs[0]):
         status = "stable_decayed"
     if status is None:
         status = "unstable" if sigma * p.lam > cfg["sigma_tol"] else "stable"
@@ -593,6 +704,14 @@ def main(argv=None):
     )
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument(
+        "--noise-space",
+        choices=("state", "C"),
+        default=None,
+        help="where the initial noise is added: the evolved state (default: C, or log C "
+        "with log_conformation) or C in either mode (C), to compare the two formulations "
+        "from the same initial perturbation",
+    )
+    ap.add_argument(
         "--sigma-tol",
         type=float,
         default=0.01,
@@ -619,6 +738,41 @@ def main(argv=None):
         help="save field snapshots per case to OUT/fields/ (for viz_sweep.py movie)",
     )
     ap.add_argument("--fields-per-period", type=int, default=10)
+    init = ap.add_mutually_exclusive_group()
+    init.add_argument(
+        "--init-from",
+        default=None,
+        metavar="FOLDER:CASE[:FRAME]",
+        help="start from a saved field (see 'Initial state' above)",
+    )
+    init.add_argument(
+        "--init-rest",
+        action="store_true",
+        help="start from rest, C = I, instead of the homogeneous steady state",
+    )
+    ap.add_argument(
+        "--init-mode",
+        default=None,
+        metavar="optimal|pair|N1,N2[;M1,M2...]",
+        help="perturb with lattice modes (+-n pairs) instead of noise, each shaped as its "
+        "optimal linear perturbation from kelvin_kr.py, summed and scaled to peak |dC| = amp: "
+        "'optimal' = the most amplified mode with |n| <= 4; 'pair' = that mode plus the most "
+        "amplified mode in the mirror lobe (two oblique waves); 'N1,N2' or 'N1,N2;M1,M2' "
+        "= given modes. Needs non-log conformation and L_max = 0; writes "
+        "OUT/init_mode/case_*.json",
+    )
+    ap.add_argument("--init-scale", type=float, default=1.0,
+                    help="scale the loaded fluctuation C - <C> (with --init-from)")
+    ap.add_argument("--init-mean", choices=("saved", "base"), default="saved",
+                    help="put the loaded fluctuation on the saved cell average or on the "
+                    "homogeneous steady state (with --init-from)")
+    ap.add_argument(
+        "--decay-stop",
+        type=float,
+        default=None,
+        help="stop a case (status stable_decayed) once its rms falls below this fraction "
+        "of the initial rms, e.g. 0.01 for threshold searches; default: only at roundoff",
+    )
     ap.add_argument(
         "--stiff-cfl",
         type=float,
@@ -647,6 +801,12 @@ def main(argv=None):
         help="KR periods (remaps) per stage of a --schedule",
     )
     ap.add_argument("--workers", type=int, default=1)
+    ap.add_argument(
+        "--gpu",
+        action="store_true",
+        help="run the solver on the GPU (CuPy); worth it for N >= 256. With --workers "
+        "W > 1 the W cases share the one GPU",
+    )
     ap.add_argument("--out", default="sweep_out")
     ap.add_argument(
         "--resume",
@@ -718,6 +878,8 @@ def main(argv=None):
         for combo in itertools.product(*sweeps.values())
     ]
     cfg = {k: getattr(args, k) for k in CONFIG_KEYS}
+    if args.gpu:  # only when set, so config.json of earlier sweeps still matches (--resume)
+        cfg["gpu"] = True
     if "modes" != args.noise_length or "modes" != args.forcing_length:
         if any(c["D"] <= 0 for c in cases):
             raise SystemExit("extension/relaxation noise or forcing lengths need D > 0")
@@ -890,19 +1052,22 @@ def estimated_costs(plans, cost):
     }
 
 
-def _benchmark_case(pdict, warmup=2, steps=8):
+def _benchmark_case(pdict, gpu=False, warmup=2, steps=8):
     """Seconds per time step of one case's solver (state: rest plus small noise)."""
-    s = KRSolver(case_params(pdict), 1000)
+    s = KRSolver(case_params(pdict), 1000, gpu=gpu)
     s.perturb(1e-4, seed=0)
     for _ in range(warmup):
         s.step()
+    sync = s.xp.cuda.Device().synchronize if gpu else (lambda: None)
+    sync()  # GPU work is asynchronous: time only completed steps
     t0 = time.perf_counter()
     for _ in range(steps):
         s.step()
+    sync()
     return (time.perf_counter() - t0) / steps
 
 
-def benchmark_step_costs(cases, concurrent):
+def benchmark_step_costs(cases, concurrent, gpu=False):
     """{N: seconds per step} measured with `concurrent` copies of one case of each grid
     size running at once, as in the sweep: on a shared machine each case slows down as
     more run together (memory bandwidth as well as cores), which a fixed per-step cost
@@ -911,7 +1076,9 @@ def benchmark_step_costs(cases, concurrent):
     for N in sorted({c["N"] for c in cases}):
         pdict = next(c for c in cases if c["N"] == N)
         with Pool(concurrent) as pool:
-            out[N] = float(np.median(pool.map(_benchmark_case, [pdict] * concurrent)))
+            out[N] = float(
+                np.median(pool.starmap(_benchmark_case, [(pdict, gpu)] * concurrent))
+            )
     return out
 
 
@@ -924,7 +1091,7 @@ def step_costs(planned, args):
         return {}
     n = max(1, min(args.workers, len(cases)))
     print(f"benchmarking the time step with {n} cases running at once ...", flush=True)
-    cost = benchmark_step_costs(cases, n)
+    cost = benchmark_step_costs(cases, n, gpu=args.gpu)
     print(
         "  measured: "
         + ", ".join(f"N = {N}: {1000 * v:.0f} ms/step" for N, v in cost.items())

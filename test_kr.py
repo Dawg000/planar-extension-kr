@@ -1,3 +1,4 @@
+import os
 """Verification tests for kr_solver. Run with `pytest test_kr.py` or `python test_kr.py`."""
 
 import dataclasses
@@ -678,6 +679,65 @@ def test_stretch_reconstruction_inverts_finite_extensibility():
     )
 
 
+# --- invariant fields ---------------------------------------------------------------------
+def _frames(mean, dC, A):
+    """A one-frame saved-fields dict as sweep_kr writes it."""
+    return dict(dC=dC[None], mean=np.asarray(mean, float)[None], lattice=A[None])
+
+
+def test_resample_round_trip_and_matches_upsample():
+    from fields_kr import resample
+    from viz_sweep import upsample
+
+    rng = np.random.default_rng(1)
+    N = 32
+    F = np.fft.fft2(rng.standard_normal((N, N)))
+    n = np.fft.fftfreq(N, 1.0 / N)
+    F[(np.abs(n)[:, None] >= N // 2) | (np.abs(n)[None, :] >= N // 2)] = 0  # band-limited
+    f = np.fft.ifft2(F).real
+    assert np.allclose(resample(f, 2 * N), upsample(f, 2 * N))
+    assert np.allclose(resample(resample(f, 2 * N), N), f)
+
+
+def test_invariants_of_uniform_state_match_hand_values():
+    """S = [[3, 1], [1, 1]] with no perturbation: s1 - s2 = sqrt(8), order sqrt(8)/4, major
+    axis at 22.5 deg from D0's extension axis, tau0:D0 = G eps_dot (Sxx - Syy)."""
+    from fields_kr import flow_fields
+
+    p = Params(model="rolie_poly", eps_dot=10.0, G=2.0, eta_s=0.01, tau_R=0.05)
+    N = 16
+    fr = _frames([3.0, 1.0, 1.0, 1.0], np.zeros((4, N, N), np.float32), np.eye(2))
+    F = flow_fields(fr, p, 0, {"aniso", "order", "misalign", "power_self", "wi"}, N)
+    assert np.isclose(F["aniso_mean"], np.sqrt(8))
+    assert np.isclose(F["order_mean"], np.sqrt(8) / 4)
+    assert np.allclose(F["misalign"], 22.5)
+    assert np.isclose(F["P0"], 2.0 * 10.0 * 2.0)
+    assert np.allclose(F["wi"], 0) and np.isclose(F["wi_base"], 0.5)
+    assert np.allclose(F["power_self"], 0)
+
+
+def test_perturbation_stress_power_balances_viscous_dissipation():
+    """At Re = 0, <tau':D'> = -2 eta_s <D':D'> on the cell, for a random smooth stress
+    fluctuation on a deformed KR lattice; and every derived field comes back zero-mean."""
+    from fields_kr import DERIVED, field_frames, flow_fields
+
+    p = Params(model="rolie_poly", eps_dot=1.0, G=1.0, eta_s=0.05, tau_R=0.1)
+    N = 32
+    rng = np.random.default_rng(2)
+    n = np.fft.fftfreq(N, 1.0 / N)
+    low = (np.abs(n)[:, None] <= 4) & (np.abs(n)[None, :] <= 4)
+    dC = np.array(
+        [np.fft.ifft2(np.fft.fft2(rng.standard_normal((N, N))) * low).real for _ in range(4)]
+    )
+    A = R @ M @ np.diag([np.exp(0.3), np.exp(-0.3)])  # a deformed cell, not a square
+    fr = _frames([2.0, 0.1, 0.5, 1.0], 0.2 * dC, A)
+    F = flow_fields(fr, p, 0, {"power_self"}, 2 * N)
+    assert F["self_mean"] < 0 and np.isclose(F["self_mean"], F["visc_check"], rtol=1e-8)
+    for name in DERIVED:
+        f = field_frames(fr, p, name)
+        assert f.shape == (1, N, N) and np.all(np.isfinite(f)) and abs(f.mean()) < 1e-12
+
+
 # --- flow type ----------------------------------------------------------------------------
 def test_flow_type_known_flows():
     from flowtype_kr import flow_type
@@ -1081,6 +1141,168 @@ def test_stretch_history_from_saved_fields():
             assert os.path.exists(
                 os.path.join(out, "figures", "movie_stretch_all_cases_0.mp4")
             )
+
+
+
+def _init_sweep(out, extra):
+    import contextlib
+    import io
+
+    from sweep_kr import main
+
+    base = ["--model", "rolie_poly", "--set", "log_conformation=false", "--set", "N=16"]
+    base += ["--set", "L_max=0", "--set", "eps_dot=10", "--set", "tau_R=0.00667"]
+    base += ["--set", "D=0.004", "--steps-per-period", "200", "--saturation", "100"]
+    base += ["--save-fields", "--fields-per-period", "4", "--max-cfl", "1.5", "--out", out]
+    with contextlib.redirect_stdout(io.StringIO()):
+        main(base + extra)
+    path = os.path.join(out, "fields", "case_0000.npz")
+    return dict(np.load(path)) if os.path.exists(path) else None  # None: the case errored
+
+
+def test_init_from_continues_a_run():
+    """--init-from a period-boundary frame with --amp 0 continues the saved run, and a frame
+    inside a period is refused."""
+    import csv
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as tmp:
+        a = _init_sweep(os.path.join(tmp, "a"), ["--amp", "0.05", "--strain", "2.9"])
+        b = _init_sweep(os.path.join(tmp, "b"), ["--amp", "0", "--strain", "0.96",
+                                                 "--init-from", os.path.join(tmp, "a") + ":0:4"])
+        assert np.abs(b["dC"][0] - a["dC"][4]).max() < 1e-6
+        assert np.abs(b["dC"][4] - a["dC"][8]).max() < 1e-5  # one period later
+        assert np.allclose(b["lattice"][4], a["lattice"][8])
+        _init_sweep(os.path.join(tmp, "c"), ["--amp", "0", "--strain", "0.5",
+                                             "--init-from", os.path.join(tmp, "a") + ":0:2"])
+        row = next(csv.DictReader(open(os.path.join(tmp, "c", "results.csv"))))
+        assert row["status"].startswith("error") and "period boundary" in row["status"]
+
+
+def test_init_rest_follows_startup_ode():
+    """--init-rest starts at C = I, and a nearly uniform start-up follows the 0D ODE."""
+    import tempfile
+
+    from scipy.integrate import solve_ivp
+
+    from kr_solver import Params, homogeneous_rhs
+
+    with tempfile.TemporaryDirectory() as tmp:
+        r = _init_sweep(os.path.join(tmp, "r"), ["--amp", "1e-8", "--strain", "1.5", "--init-rest"])
+    p = Params(model="rolie_poly", eps_dot=10, tau_R=0.00667, L_max=0)
+    sol = solve_ivp(lambda t, c: homogeneous_rhs(c, p), (0, r["t"][-1]), [1, 0, 1, 1],
+                    t_eval=r["t"], rtol=1e-10, atol=1e-12)
+    assert np.allclose(r["mean"][0], [1, 0, 1, 1])
+    assert np.abs(r["mean"][:, [0, 2, 3]] - sol.y[[0, 2, 3]].T).max() < 1e-5
+
+
+def test_edge_ladder_finds_and_shifts_bracket():
+    """edge_kr --amp-guess: the ladder shifts until it straddles the threshold."""
+    from edge_kr import find_bracket, ladder_bracket
+
+    a_c = 0.37
+    fake = lambda amps: ["grew" if a > a_c else "decayed" for a in amps]
+    for guess in (1.0, 100.0, 1e-4):  # inside, far above, far below the ladder
+        lo, hi = find_bracket(guess, 2.0, 3, 6, fake, lambda m: None)
+        assert lo < a_c < hi and np.isclose(hi / lo, 2.0)
+    # threshold between two consecutive shifted ladders (the gap between their end rungs)
+    a_c = 0.09  # ladder around 1 spans 0.125-8 (all grow); the next spans 0.00098-0.0625
+    fake = lambda amps: ["grew" if a > a_c else "decayed" for a in amps]
+    lo, hi = find_bracket(1.0, 2.0, 3, 4, fake, lambda m: None)
+    assert (lo, hi) == (0.0625, 0.125)
+    assert ladder_bracket([1, 2, 4], ["decayed", "undecided", "grew"]) == (1, 4)
+    assert ladder_bracket([1, 2, 4], ["grew", "grew", "grew"]) is None
+
+
+def test_lifetime_kaplan_meier():
+    """lifetime_kr survival: censored runs leave the risk set without a step."""
+    from lifetime_kr import survival
+
+    km, med = survival(np.array([1.0, 2.0, 3.0, 4.0]), np.array([True, True, False, True]))
+    assert np.allclose(km[:, 1], [1.0, 0.75, 0.5, 0.0]) and med == 2.0
+    _, med = survival(np.array([1.0, 5.0, 5.0]), np.array([True, False, False]))
+    assert np.isnan(med)
+
+
+def test_phase_zero_crossings_interpolate_in_log_rms():
+    from phase_kr import zero_crossings
+
+    rms = np.array([1e-3, 1e-2, 1e-1, 1.0])
+    rate = np.array([-1.0, 1.0, 1.0, -1.0])
+    zc = zero_crossings(rms, rate)
+    assert [d for _, d in zc] == ["up", "down"]
+    assert np.isclose(zc[0][0], np.sqrt(1e-3 * 1e-2)) and np.isclose(zc[1][0], np.sqrt(0.1))
+
+
+def test_newton_gmres_and_arnoldi_on_matrices():
+    from newton_kr import arnoldi, gmres, norm
+
+    rng = np.random.default_rng(0)
+    A = 3 * np.eye(40) + 0.3 * rng.standard_normal((40, 40))
+    b = rng.standard_normal(40)
+    y, _, res = gmres(lambda v: A @ v, b, 1e-10, 40)
+    assert res < 1e-10 and norm(A @ y - b) < 1e-9 * norm(b)
+    Q, _ = np.linalg.qr(rng.standard_normal((120, 120)))
+    D = np.diag(np.r_[2.618, 1.5, 0, 0, 0.1 * rng.random(116)])
+    D[2:4, 2:4] = [[0.9, 0.3], [-0.3, 0.9]]
+    mu, resid, _ = arnoldi(lambda v: Q @ D @ Q.T @ v, rng.standard_normal(120), 25)
+    assert np.allclose(mu[:4], [2.618, 1.5, 0.9 + 0.3j, 0.9 - 0.3j], atol=1e-8)
+
+
+def test_period_map_shift_equivariance_and_recentering():
+    """Phi(x shifted by theta) = Phi(x) shifted by M theta (exact for grid shifts), and
+    recenter() undoes an offset from the translation fixed point."""
+    from newton_kr import PeriodMap, fluct, measure_shift, norm, recenter
+    from sweep_kr import steady_state
+
+    p = Params("rolie_poly", eps_dot=4.64, tau_R=0.005388, beta=0.045, eta_s=0.001, D=1e-3, N=16)
+    C0 = steady_state(p)
+    phi = PeriodMap(p, 300)
+    rng = np.random.default_rng(1)
+    h = np.fft.fft2(rng.standard_normal((3, 16, 16)))
+    h[:, (abs(phi.n1) > 2) | (abs(phi.n2) > 2)] = 0
+    x = np.broadcast_to(C0[:, None, None], (4, 16, 16)).copy()
+    x[:3] += 0.01 * np.fft.ifft2(h).real
+    th = np.array([3, 5]) / 16
+    y = phi(x)
+    lhs, rhs = phi(phi.shift(x, th)), phi.shift(y, phi.M @ th)
+    assert norm(lhs - rhs) < 1e-10 * norm(fluct(rhs))
+    d, rel = measure_shift(phi, x, phi.shift(x, [0.1234, -0.3]))
+    assert np.allclose(d, [0.1234, -0.3], atol=1e-8) and rel < 1e-8
+    # a pattern y that maps to itself shifted by (M - I) theta0 is recentered by theta0
+    th0 = np.array([0.21, -0.37])
+    xr, _, theta0, _ = recenter(phi, x, phi.shift(x, (phi.M - np.eye(2)) @ th0), lambda m: None)
+    assert np.allclose((theta0 - th0 + 0.5) % 1 - 0.5, 0, atol=1e-8)
+
+
+def test_newton_deflation_keeps_the_other_eigenvalues():
+    """(I - P) B (I - P), P the projector on a B-invariant subspace, has B's other eigenvalues."""
+    from newton_kr import arnoldi
+
+    rng = np.random.default_rng(3)
+    S = rng.standard_normal((60, 60))
+    lam = np.r_[2.618, 0.382, 2.61, 1.3, 0.5 * rng.random(56)]
+    B = S @ np.diag(lam) @ np.linalg.inv(S)  # columns 0, 1 of S span an invariant subspace
+    Q, _ = np.linalg.qr(S[:, :2])
+    proj = lambda v: v - Q @ (Q.T @ v)
+    mu, _, _ = arnoldi(lambda v: proj(B @ proj(v)), proj(rng.standard_normal(60)), 30)
+    assert np.allclose(np.sort(mu.real[:2])[::-1], [2.61, 1.3], atol=1e-6)
+    assert not np.any(np.isclose(np.abs(mu), 2.618, atol=1e-3))
+
+
+def test_newton_central_differences_are_second_order():
+    """Central J v is exact for a quadratic map; forward has an O(step) error."""
+    from newton_kr import jvp_factory, norm
+
+    rng = np.random.default_rng(4)
+    x = 1.0 + 0.01 * rng.standard_normal((4, 6, 6))
+    v = rng.standard_normal(x.shape)
+    phi = lambda z: z**2
+    exact = 2 * x * v
+    cen = jvp_factory(phi, x, phi(x), 1e-2, central=True)(v)
+    fwd = jvp_factory(phi, x, phi(x), 1e-2)(v)
+    assert norm(cen - exact) < 1e-9 * norm(exact)
+    assert norm(fwd - exact) > 1e-3 * norm(exact)
 
 
 if __name__ == "__main__":

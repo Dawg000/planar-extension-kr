@@ -1,4 +1,6 @@
-"""Fourier analysis of the chain stretch for sweep_kr.py runs (needs --save-fields).
+"""Fourier analysis of fluctuation fields (default: the chain stretch) for sweep_kr.py runs
+(needs --save-fields). Every subcommand takes --field with one or more field names, each
+analysed in turn (see "Field analysed" below).
 
   python fourier_kr.py compare SWEEP_DIR --cases 3 7 12 [--window 0.5:1] [--fold]
       Strain-window-averaged polar spectra of the stretch fluctuation, one map per case
@@ -18,7 +20,9 @@
 
   python fourier_kr.py kmap SWEEP_DIR [SWEEP_DIR ...] --case 4 [--field txx] [--fold]
       Mode power on a fixed (kx, ky) grid, averaged over the window (and the folders, e.g.
-      seeds): the window average of single_frame_spectrum's k-plane panel.
+      seeds): the window average of single_frame_spectrum's k-plane panel. --overview
+      draws every --field given in one figure, on one colour scale and one k range (the
+      widest of the fields' automatic ranges, or --kmax).
 
 Window (compare, peaks, across, kmap): --window A:B keeps frames between A and B times the
 run's final strain (default 0.5:1). --skip-strain S discards frames before Hencky strain S
@@ -32,8 +36,12 @@ y -> -y, which take theta to 180 deg - theta, so mirror-image structures (e.g. b
 asymmetry. The "overall" mean orientation and anisotropy are always from the unfolded
 spectrum.
 
-Field analysed: the chain stretch lambda = sqrt(tr C / 3), as its fluctuation lambda - <lambda>.
-tr C comes from the saved tau/G fluctuation plus its cell average (finite extensibility is
+Field analysed (--field, default stretch): any field of fields_kr.FIELDS, as its fluctuation
+about the cell mean: the stress components txx, tyy, txy and N1, the chain stretch, and the
+frame-invariant aniso, order, misalign_sin, power_base, power_flow, power_self and wi (defined
+in fields_kr; power_base = eps_dot N1', so its spectrum is N1's). Output names and titles gain
+the field name, except for the stretch, whose names are unchanged. The chain stretch is
+lambda = sqrt(tr C / 3), as its fluctuation lambda - <lambda>. tr C comes from the saved tau/G fluctuation plus its cell average (finite extensibility is
 inverted: tr(fC) = f tr C). Sweeps saved before the cell average was stored use the
 homogeneous steady state instead, which is exact to first order in the perturbation.
 
@@ -83,8 +91,8 @@ from matplotlib.colors import LinearSegmentedColormap, LogNorm
 from matplotlib.ticker import FuncFormatter
 from scipy import ndimage
 
-from kr_solver import XX, YY, ZZ, stress_conformation
-from sweep_kr import steady_state
+from fields_kr import FIELDS, field_frames, load_frames  # noqa: F401 (re-exported)
+from fields_kr import stretch_field, stretch_fluctuation  # noqa: F401 (re-exported)
 from viz_common import (
     GRID,
     INK,
@@ -114,47 +122,17 @@ SEQUENTIAL = LinearSegmentedColormap.from_list(
 LETTERS = "ABCDEFGH"
 
 
+def field_title(field):
+    """Name of the analysed field in titles: 'Chain-stretch' or e.g. 'aniso (δ(s₁ − s₂))'."""
+    return "Chain-stretch" if field == "stretch" else f"{field} ({FIELDS[field]})"
+
+
+def field_tag(field):
+    """File-name part for the field: empty for the stretch, so stretch names are unchanged."""
+    return "" if field == "stretch" else f"_{field}"
+
+
 # --- fields and spectra ---------------------------------------------------------------
-def load_frames(folder, c):
-    path = os.path.join(folder, "fields", f"case_{c:04d}.npz")
-    if not os.path.exists(path):
-        raise SystemExit(f"{path} not found: rerun the sweep with --save-fields")
-    with np.load(path) as d:
-        frames = {k: d[k] for k in d.files}
-    if frames["dC"].shape[1] < 4:
-        raise SystemExit(
-            f"case {c}: the stretch needs the zz component, which sweeps run "
-            "before it was saved do not have; rerun with the current sweep_kr.py"
-        )
-    frames["strain"] = float(frames["eps_dot"]) * frames["t"]
-    return frames
-
-
-def stretch_fluctuation(frames, p):
-    """lambda - <lambda> on the lattice grid, one array per frame (float64)."""
-    lam = stretch_field(frames, p)
-    return lam - lam.mean(axis=(1, 2), keepdims=True)
-
-
-def stretch_field(frames, p):
-    """Chain stretch lambda = sqrt(tr C / 3) on the lattice grid, one array per frame."""
-    dC = frames[
-        "dC"
-    ]  # float32; only the trace is promoted, to keep memory down at large N
-    if "mean" in frames:
-        mean_tr = frames["mean"][:, XX] + frames["mean"][:, YY] + frames["mean"][:, ZZ]
-    else:  # older sweeps: the homogeneous steady state stands in for the cell average
-        S0 = stress_conformation(steady_state(p), p)
-        mean_tr = np.full(len(dC), S0[XX] + S0[YY] + S0[ZZ])
-    tr_S = mean_tr[:, None, None] + (dC[:, XX] + dC[:, YY] + dC[:, ZZ]).astype(float)
-    if p.L_max:  # tr(fC) = f tr C, f = a / (1 - trC / 3L^2), a = 1 - 1/L^2
-        L2 = p.L_max**2
-        tr_C = tr_S / ((1 - 1 / L2) + tr_S / (3 * L2))
-    else:
-        tr_C = tr_S
-    return np.sqrt(tr_C / 3)
-
-
 def mode_wavevectors(A, N):
     """Physical (kx, ky) of the dealiased modes (k = 0 excluded) and their index mask."""
     n = np.fft.fftfreq(N, 1.0 / N)
@@ -358,8 +336,10 @@ def analyse_case(
     percentile=99.0,
     skip=None,
     fold=False,
+    field="stretch",
 ):
-    """Spectra of the stretch fluctuation for one case.
+    """Spectra of a fluctuation field (a fields_kr.FIELDS name; default the stretch) for
+    one case.
 
     window: (start, end) as fractions of the case's final strain; frames in that strain
             range are averaged. skip: absolute strain to discard instead of the window's
@@ -371,15 +351,15 @@ def analyse_case(
     c = int(row["case"])
     p = case_params(config, row)
     frames = load_frames(folder, c)
-    lam = stretch_fluctuation(frames, p)
+    fld = field_frames(frames, p, field)
     e = frames["strain"]
-    N = lam.shape[-1]
+    N = fld.shape[-1]
     if k_edges is None:
         k_edges = k_edges_for(frames["lattice"], N, n_k)
     nk = len(k_edges) - 1
     polar = np.zeros((len(e), nk, n_theta))
     for f in range(len(e)):
-        H = bin_polar(*frame_power(lam[f], frames["lattice"][f]), k_edges, n_theta)
+        H = bin_polar(*frame_power(fld[f], frames["lattice"][f]), k_edges, n_theta)
         polar[f] = H / H.sum() if normalize and H.sum() > 0 else H
     sel, e0, e1 = window_mask(e, window, skip)
     if not sel.any():
@@ -396,6 +376,7 @@ def analyse_case(
     return dict(
         case=c,
         p=p,
+        field=field,
         strain=e,
         window=(e0, e1),
         n_frames=int(sel.sum()),
@@ -405,7 +386,7 @@ def analyse_case(
         polar=shown,
         radial_avg=radial[sel].mean(axis=0),
         radial_t=radial,
-        variance=float(np.mean(np.var(lam[sel], axis=(1, 2)))),
+        variance=float(np.mean(np.var(fld[sel], axis=(1, 2)))),
         peaks=find_peaks(shown, k_edges, n_theta, percentile, fold=fold),
         overall=overall(avg, k_edges, n_theta),
     )
@@ -462,7 +443,16 @@ def peak_text(res):
 
 
 def compare(
-    folder, cases, window, normalize, n_k, n_theta, percentile, skip=None, fold=False
+    folder,
+    cases,
+    window,
+    normalize,
+    n_k,
+    n_theta,
+    percentile,
+    skip=None,
+    fold=False,
+    field="stretch",
 ):
     config, rows, _ = load_sweep(folder)
     names = list(config["sweeps"])
@@ -490,6 +480,7 @@ def compare(
             percentile,
             skip,
             fold,
+            field,
         )
         for c in cases
     ]
@@ -513,7 +504,7 @@ def compare(
     title_h = max(len(t) for t in titles) * line + 0.22
     span = window_text(window, skip)
     head = (
-        f"Chain-stretch spectra, averaged over {span}, each frame normalized to unit "
+        f"{field_title(field)} spectra, averaged over {span}, each frame normalized to unit "
         f"variance{', θ folded onto 0–90° (θ and 180° − θ added)' if fold else ''}. "
         f"Peaks: wavelength λ = 2π/|k|, angle θ of k, % of variance, ×contrast "
         f"(peak / median density)."
@@ -590,7 +581,7 @@ def compare(
     )
     cb = fig.colorbar(mesh, cax=cax)
     cb.set_label(
-        "fraction of stretch variance per unit ln|k| per rad", color=INK2, fontsize=8
+        f"fraction of {field} variance per unit ln|k| per rad", color=INK2, fontsize=8
     )
     cb.ax.tick_params(colors=MUTED, labelsize=7)
     cb.outline.set_edgecolor(GRID)
@@ -643,7 +634,7 @@ def compare(
     os.makedirs(out, exist_ok=True)
     tag = "_folded" if fold else ""
     path = os.path.join(
-        out, f"fourier_stretch_cases_{'-'.join(map(str, cases))}{tag}.png"
+        out, f"fourier_{field}_cases_{'-'.join(map(str, cases))}{tag}.png"
     )
     fig.savefig(path, facecolor=SURFACE)
     plt.close(fig)
@@ -656,9 +647,11 @@ def compare(
             print("   ", s)
 
 
-def spectrogram(folder, c, n_k, n_theta):
+def spectrogram(folder, c, n_k, n_theta, field="stretch"):
     config, rows, _ = load_sweep(folder)
-    r = analyse_case(folder, config, rows[c], (0.0, 1.0), n_k, n_theta, False)
+    r = analyse_case(
+        folder, config, rows[c], (0.0, 1.0), n_k, n_theta, False, field=field
+    )
     edges, e = r["k_edges"], r["strain"]
     S = r["radial_t"]
     frac = S / np.where(
@@ -695,12 +688,12 @@ def spectrogram(folder, c, n_k, n_theta):
     a1.legend(frameon=False, fontsize=8, labelcolor=INK2, loc="upper left")
     a1.tick_params(colors=MUTED, labelsize=8)
     cb = fig.colorbar(m, ax=a1, pad=0.02)
-    cb.set_label("fraction of stretch variance per unit ln|k|", color=INK2, fontsize=8)
+    cb.set_label(f"fraction of {field} variance per unit ln|k|", color=INK2, fontsize=8)
     cb.ax.tick_params(colors=MUTED, labelsize=7)
     cb.outline.set_edgecolor(GRID)
     style_plot(a2)
     a2.semilogy(e, S.sum(axis=1), color=INK2, lw=1.6)
-    a2.set_ylabel("stretch variance", color=INK2, fontsize=9)
+    a2.set_ylabel(f"{field} variance", color=INK2, fontsize=9)
     a2.set_xlabel("Hencky strain ε = ε̇t", color=INK2, fontsize=9)
     fig.text(
         0.02,
@@ -716,14 +709,14 @@ def spectrogram(folder, c, n_k, n_theta):
     )
     out = os.path.join(folder, "figures")
     os.makedirs(out, exist_ok=True)
-    path = os.path.join(out, f"fourier_spectrogram_case_{c:04d}.png")
+    path = os.path.join(out, f"fourier_spectrogram{field_tag(field)}_case_{c:04d}.png")
     fig.savefig(path, facecolor=SURFACE)
     plt.close(fig)
     print("wrote", path)
 
 
 def _peaks_job(job):
-    folder, config, row, window, normalize, n_k, n_theta, percentile, skip, fold = job
+    folder, config, row, window, normalize, n_k, n_theta, percentile, skip, fold, field = job
     try:
         r = analyse_case(
             folder,
@@ -737,6 +730,7 @@ def _peaks_job(job):
             percentile,
             skip,
             fold,
+            field,
         )
         return (
             int(row["case"]),
@@ -764,6 +758,7 @@ def peaks_table(
     hue_name,
     skip=None,
     fold=False,
+    field="stretch",
 ):
     config, rows, _ = load_sweep(folder)
     names = list(config["sweeps"])
@@ -785,19 +780,20 @@ def peaks_table(
             percentile,
             skip,
             fold,
+            field,
         )
         for c in cases
     ]
     with Pool(workers) as pool:
         results = sorted(pool.imap_unordered(_peaks_job, jobs))
     tag = "_folded" if fold else ""
-    out_csv = os.path.join(folder, f"fourier_peaks{tag}.csv")
+    out_csv = os.path.join(folder, f"fourier_peaks{field_tag(field)}{tag}.csv")
     cols = [
         "case",
         *names,
         "status",
         "n_frames",
-        "stretch_variance",
+        f"{field}_variance",
         "k_mean",
         "wavelength_mean",
         "theta_mean_deg",
@@ -822,7 +818,7 @@ def peaks_table(
                 **o,
                 "case": c,
                 "n_frames": nf,
-                "stretch_variance": var,
+                f"{field}_variance": var,
                 "note": err or "",
             }
             if o:
@@ -922,14 +918,14 @@ def peaks_table(
     a2.set_yticks([0, 45, 90] if fold else [0, 45, 90, 135, 180])
     a2.set_xlabel(x_name, color=INK2, fontsize=9)
     a1.set_title(
-        f"Chain-stretch spectra per case ({len(good)} cases)",
+        f"{field_title(field)} spectra per case ({len(good)} cases)",
         color=INK,
         fontsize=9,
         loc="left",
     )
     a1.legend(frameon=False, fontsize=8, labelcolor=INK2)
     fig.tight_layout()
-    path = os.path.join(folder, "figures", f"fourier_peaks_summary{tag}.png")
+    path = os.path.join(folder, "figures", f"fourier_peaks_summary{field_tag(field)}{tag}.png")
     os.makedirs(os.path.dirname(path), exist_ok=True)
     fig.savefig(path, facecolor=SURFACE)
     plt.close(fig)
@@ -1078,7 +1074,6 @@ def across_case(
     folders, c, field="txx", window=(0.5, 1.0), blocks=5, n_k=40, inject=None, skip=None
 ):
     """across_analysis for one case of several sweep folders that differ only in the seed."""
-    from structure_kr import field_frames
 
     runs, params = [], []
     for folder in folders:
@@ -1197,8 +1192,10 @@ def kmap_case(
     are bin_ x 2 pi / L wide, i.e. about bin_^2 modes each (the k-space area per mode);
     the lattice modes move through the fixed bins as the cell deforms, so the average
     fills in what a single frame leaves as scattered points. fold: (kx, ky) -> (|kx|, |ky|),
-    adding the mirror images; without it the map is already symmetric under k -> -k."""
-    from structure_kr import field_frames, gradient_lengths
+    adding the mirror images; without it the map is already symmetric under k -> -k.
+    kmax: binned range; default 3.2 / cutoff length (kept as 'kmax_auto'), "all" for every
+    resolved mode (for maps shown together on a shared range)."""
+    from structure_kr import gradient_lengths
 
     fields, lattices, n_per, params = [], [], [], []
     for folder in folders:
@@ -1216,7 +1213,11 @@ def kmap_case(
         raise SystemExit(f"case {c} has different parameters in these folders")
     fields, lattices = np.concatenate(fields), np.concatenate(lattices)
     cut = gradient_lengths(fields, lattices)["cutoff_across"]
-    kmax = kmax or 3.2 / cut
+    kmax_auto = 3.2 / cut
+    if kmax == "all":
+        N = fields.shape[-1]
+        kmax = max(np.hypot(*mode_wavevectors(A, N)[:2]).max() for A in lattices)
+    kmax = kmax or kmax_auto
     dk = bin_ * 2 * np.pi / math.sqrt(abs(np.linalg.det(lattices[0])))
     n = int(math.ceil(kmax / dk))
     edges = dk * np.arange(0, n + 1) if fold else dk * (np.arange(-n, n + 2) - 0.5)
@@ -1239,23 +1240,23 @@ def kmap_case(
         fold=fold,
         cutoff=cut,
         kmax=kmax,
+        kmax_auto=kmax_auto,
         edges=edges,
         density=H / len(fields) / dk**2,  # fraction of variance per unit k-area
         e_across=across_direction(fields, lattices),
     )
 
 
-def kmap_figure(r):
-    edges, D, kmax, cut = r["edges"], r["density"], r["kmax"], r["cutoff"]
-    fig, ax = plt.subplots(figsize=(5.6 if r["fold"] else 6.2, 5.0), dpi=150)
-    fig.patch.set_facecolor(SURFACE)
-    vals = D[D > 0]
+def draw_kmap(ax, r, norm, kmax):
+    """One k-plane map on ax, shown over |k_x|, |k_y| <= kmax with colour norm `norm`: the
+    density, the |k| = 1/cutoff circle and the across direction (dotted)."""
+    edges, D, cut = r["edges"], r["density"], r["cutoff"]
     m = ax.pcolormesh(
         edges,
         edges,
         np.where(D > 0, D, np.nan).T,
         cmap=SEQUENTIAL,
-        norm=LogNorm(vals.max() * 1e-6, vals.max()),
+        norm=norm,
         shading="flat",
         rasterized=True,
     )
@@ -1281,6 +1282,15 @@ def kmap_figure(r):
     ax.tick_params(colors=MUTED, labelsize=7.5)
     for sp in ax.spines.values():
         sp.set_color(GRID)
+    return m
+
+
+def kmap_figure(r):
+    D = r["density"]
+    fig, ax = plt.subplots(figsize=(5.6 if r["fold"] else 6.2, 5.0), dpi=150)
+    fig.patch.set_facecolor(SURFACE)
+    vals = D[D > 0]
+    m = draw_kmap(ax, r, LogNorm(vals.max() * 1e-6, vals.max()), r["kmax"])
     cb = fig.colorbar(m, ax=ax, fraction=0.046, pad=0.02)
     cb.ax.tick_params(colors=MUTED, labelsize=7)
     cb.outline.set_edgecolor(GRID)
@@ -1310,6 +1320,70 @@ def kmap_figure(r):
     return path
 
 
+def kmap_overview_figure(results, kmax=None):
+    """kmap results for several fields (same case, folders and window) in one figure, on
+    one colour scale and one k range: kmax, or the widest automatic range of the fields.
+    The maps are fractions of each field's variance, so the colours compare directly."""
+    r0 = results[0]
+    kmax = kmax or max(r["kmax_auto"] for r in results)
+    vmax = max(r["density"].max() for r in results)
+    norm = LogNorm(vmax * 1e-6, vmax)
+    n = len(results)
+    nrows = math.ceil(n / 4)  # at most 4 per row, rows filled evenly
+    ncols = math.ceil(n / nrows)
+    P = 3.1
+    fig, axes = plt.subplots(
+        nrows,
+        ncols,
+        figsize=(ncols * P + 1.1, nrows * (P + 0.35) + 0.75),
+        dpi=150,
+        squeeze=False,
+    )
+    fig.patch.set_facecolor(SURFACE)
+    for ax, r in zip(axes.flat, results):
+        m = draw_kmap(ax, r, norm, kmax)
+        ax.set_title(
+            f"{r['field']}  {FIELDS[r['field']]}", color=INK, fontsize=8.5, loc="left"
+        )
+    for ax in axes.flat[n:]:
+        ax.set_visible(False)
+    span = window_text(r0["window"], r0["skip"])
+    fig.suptitle(
+        "\n".join(
+            wrap(
+                f"case {r0['case']} · mean of {sum(r0['n_frames'])} frames "
+                f"({len(r0['folders'])} folder(s)), {span}"
+                + (" · folded (|k_x|, |k_y|)" if r0["fold"] else "")
+                + " · one colour scale · dashed: |k| = 1/cutoff of each field"
+                + " · dotted: across direction",
+                ncols * 38,
+            )
+        ),
+        color=INK,
+        fontsize=9,
+        x=0.02,
+        ha="left",
+    )
+    fig.tight_layout(rect=(0, 0, 1 - 0.9 / fig.get_figwidth(), 1))
+    cax = fig.add_axes(
+        [1 - 0.75 / fig.get_figwidth(), 0.15, 0.12 / fig.get_figwidth(), 0.7]
+    )
+    cb = fig.colorbar(m, cax=cax)
+    cb.ax.tick_params(colors=MUTED, labelsize=7)
+    cb.outline.set_edgecolor(GRID)
+    cb.set_label("fraction of variance per unit k-area", color=INK2, fontsize=8)
+    out = os.path.join(r0["folders"][0], "figures")
+    os.makedirs(out, exist_ok=True)
+    tag = "_folded" if r0["fold"] else ""
+    names = "-".join(r["field"] for r in results)
+    path = os.path.join(
+        out, f"fourier_kmap_overview_{names}_case_{r0['case']:04d}{tag}.png"
+    )
+    fig.savefig(path, facecolor=SURFACE)
+    plt.close(fig)
+    return path
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
@@ -1318,6 +1392,13 @@ def main(argv=None):
 
     def common(sp):
         sp.add_argument("folder")
+        sp.add_argument(
+            "--field",
+            nargs="+",
+            choices=tuple(FIELDS),
+            default=["stretch"],
+            help="field(s) to analyse, one run each (default stretch; see fields_kr)",
+        )
         sp.add_argument("--n-k", type=int, default=48, help="log-spaced |k| bins")
         sp.add_argument(
             "--n-theta", type=int, default=36, help="angle bins over 0-180 deg"
@@ -1379,7 +1460,11 @@ def main(argv=None):
     x.add_argument("folders", nargs="+", help="sweep folders (same sweep, other seeds)")
     x.add_argument("--case", type=int, required=True)
     x.add_argument(
-        "--field", choices=("txx", "tyy", "txy", "N1", "stretch"), default="stretch"
+        "--field",
+        nargs="+",
+        choices=tuple(FIELDS),
+        default=["stretch"],
+        help="field(s) to analyse, one run each (default stretch; see fields_kr)",
     )
     windowed(x, fold=False)
     x.add_argument("--blocks", type=int, default=5, help="frame blocks per folder")
@@ -1394,7 +1479,11 @@ def main(argv=None):
     )
     km.add_argument("--case", type=int, required=True)
     km.add_argument(
-        "--field", choices=("txx", "tyy", "txy", "N1", "stretch"), default="stretch"
+        "--field",
+        nargs="+",
+        choices=tuple(FIELDS),
+        default=["stretch"],
+        help="field(s) to analyse, one run each (default stretch; see fields_kr)",
     )
     windowed(km)
     km.add_argument(
@@ -1406,7 +1495,36 @@ def main(argv=None):
         default=1.0,
         help="bin width in units of 2 pi / L (default 1)",
     )
+    km.add_argument(
+        "--overview",
+        action="store_true",
+        help="draw every --field in one figure on a shared colour scale and k range "
+        "(instead of one figure per field)",
+    )
     args = ap.parse_args(argv)
+    if args.cmd == "kmap" and args.overview:
+        results = []
+        for field in args.field:
+            r = kmap_case(
+                args.folders,
+                args.case,
+                field,
+                parse_window(args.window),
+                args.skip_strain,
+                args.fold,
+                "all",
+                args.bin,
+            )
+            print(f"case {r['case']}, {field}: cutoff {r['cutoff']:.4g}")
+            results.append(r)
+        print("wrote", kmap_overview_figure(results, args.kmax))
+        return
+    for field in args.field:  # one run per field
+        run(argparse.Namespace(**{**vars(args), "field": field}))
+
+
+def run(args):
+    """One subcommand for one field (args.field a single name)."""
     if args.cmd == "kmap":
         r = kmap_case(
             args.folders,
@@ -1459,6 +1577,7 @@ def main(argv=None):
             args.percentile,
             args.skip_strain,
             args.fold,
+            args.field,
         )
     elif args.cmd == "peaks":
         peaks_table(
@@ -1474,9 +1593,10 @@ def main(argv=None):
             args.hue_name,
             args.skip_strain,
             args.fold,
+            args.field,
         )
     else:
-        spectrogram(args.folder, args.case, args.n_k, args.n_theta)
+        spectrogram(args.folder, args.case, args.n_k, args.n_theta, args.field)
 
 
 if __name__ == "__main__":

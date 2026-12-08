@@ -1,7 +1,7 @@
 """PRL figure: perturbation size against Hencky strain for several runs.
 
   python prl_history.py RUN [RUN ...] [--measure velocity] [--relative]
-      [--labels "D = 0.01" "D = 0.005" ...] [--xmax E] [--ylim LO:HI]
+      [--labels "D = 0.01" "D = 0.005" ...] [--math-labels] [--xmax E] [--ylim LO:HI]
       [--legend-loc best] [--style markers|lines|both] [--marker-spacing S] [--width col] [--height 2.2]
       [--out path.pdf]
 
@@ -19,7 +19,12 @@ strips. All lines are black; --style sets how runs are told apart:
     lines    a different dash pattern per run (solid, dashed, dotted, dash-dot, ...)
     both     both of these
 Markers sit at strains spaced --marker-spacing apart (default: a tenth of the strain range),
-staggered from run to run so they do not overlap. Default labels are SWEEP_DIR #CASE. Writes PDF + PNG, by default
+staggered from run to run so they do not overlap. Default labels are SWEEP_DIR #CASE.
+Labels are matplotlib mathtext: anything between $...$ is set as math. In bash, put such labels
+in single quotes ('$0.52\\,A_c$'), because inside double quotes $0 expands to the shell's name.
+--math-labels wraps each whole label in $...$, so the dollar signs can be left out:
+    --math-labels --labels '0.52\\,A_c' '1.14\\,A_c'
+Writes PDF + PNG, by default
 prl_history_MEASURES.pdf in the current folder.
 """
 
@@ -75,6 +80,7 @@ def main(argv=None):
     )
     ap.add_argument("--relative", action="store_true", help="divide by initial value")
     ap.add_argument("--labels", nargs="+")
+    ap.add_argument("--math-labels", action="store_true", help="set each whole label as math ($...$)")
     ap.add_argument("--xmax", type=float)
     ap.add_argument("--ylim", help="LO:HI, applied to every panel")
     ap.add_argument("--legend-loc", default="best")
@@ -96,6 +102,8 @@ def main(argv=None):
     labels = args.labels or [f"{os.path.basename(os.path.normpath(f))} #{c}" for f, c in args.runs]
     if len(labels) != len(args.runs):
         raise SystemExit("give one label per run")
+    if args.math_labels:
+        labels = [f"${lab}$" for lab in labels]
     prl_style.use()
 
     sweeps = {f: load_sweep(f) for f in {f for f, _ in args.runs}}

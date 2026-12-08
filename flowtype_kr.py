@@ -28,6 +28,28 @@ A range starting with a minus sign needs the = form: --xi-range=-0.5:1.
     xi        flow-type parameter, as above
     speed     |v| / max|v|, the size of the deviation v = u - eps_dot (x, -y) from ideal
               planar extension (max|v| is printed in units of eps_dot * cell size)
+Frame-invariant panels, from the full in-plane stress conformation S = tau/G + I (the cell
+mean plus the saved fluctuation; S = C for Rolie-Poly without finite extensibility) and the
+full rate of strain D. Each is shown as its fluctuation scaled by its current peak, like the
+stretch, with the scale printed on the panel:
+    aniso     in-plane anisotropy Delta s = s1 - s2 = sqrt((Sxx - Syy)^2 + 4 Sxy^2), the
+              principal stress difference / G (what birefringence measures)
+    order     orientational order (s1 - s2) / (s1 + s2), anisotropy with the stretch
+              divided out (0 isotropic, 1 fully aligned)
+    misalign  signed angle (degrees) from the extension axis of D to the major axis of S;
+              exactly 0 in the base state. Shown in degrees on a cyclic map (+-90 deg is
+              the same line orientation, so they share a colour); median |angle| printed
+    power_base, power_flow, power_self
+              terms of the fluctuating stress power tau:D (with tau = tau0 + tau',
+              D = D0 + D'; tau0 the cell mean, D0 = eps_dot diag(1, -1)):
+              tau':D0 = eps_dot N1'  (work by the base flow on the stress fluctuation),
+              tau0:D' (work by the perturbation flow on the mean stress) and tau':D'
+              (self-interaction). Peaks are printed relative to the mean stress power
+              tau0:D0. At Re = 0, <tau':D'> = -2 eta_s <D':D'> on the cell; both are printed
+              (relative to tau0:D0) as a check.
+    wi        local Rouse Weissenberg number tau_R d1 (d1 the extension-rate eigenvalue of D),
+              shown as d1 / eps_dot - 1; the base value tau_R eps_dot and the current range
+              are printed (coil-stretch threshold ~0.5)
 
 --streamlines overlays instantaneous lab-frame streamlines on every panel (default none):
     deviation contours of the perturbation streamfunction psi', v = (d psi'/dy, -d psi'/dx),
@@ -54,8 +76,17 @@ from matplotlib.animation import FFMpegWriter
 from matplotlib.colors import Normalize, TwoSlopeNorm
 from scipy.ndimage import map_coordinates
 
-from fourier_kr import SEQUENTIAL, load_frames, stretch_field
-from kr_solver import stokes_velocity_hat
+from fields_kr import (  # noqa: F401 (re-exported for prl_flow_frame, test_kr)
+    INVARIANTS,
+    flow_fields,
+    flow_type,
+    load_frames,
+    perturbation_velocity_hat,
+    stretch_field,
+    streamfunction,
+    velocity_gradient,
+)
+from fourier_kr import SEQUENTIAL
 from viz_common import (
     DIVERGING,
     GRID,
@@ -74,34 +105,8 @@ LETTERS = "ABCDEFGH"
 
 
 # --- fields -----------------------------------------------------------------------------
-def perturbation_velocity_hat(dS, A, G, eta_s):
-    """(kx, ky, vx_hat, vy_hat): wavevectors and the spectral perturbation velocity on the
-    lattice grid, from one frame's stress fluctuation dS = tau/G - <tau/G> (xx, xy, yy, ...)."""
-    N = dS.shape[-1]
-    n = np.fft.fftfreq(N, 1.0 / N)
-    n1, n2 = np.meshgrid(n, n, indexing="ij")
-    B = 2 * np.pi * np.linalg.inv(A).T  # k = 2 pi A^-T n
-    kx, ky = B[0, 0] * n1 + B[0, 1] * n2, B[1, 0] * n1 + B[1, 1] * n2
-    vx, vy = stokes_velocity_hat(np.fft.fft2(dS[:3]), kx, ky, G, eta_s)
-    return kx, ky, vx, vy
-
-
-def velocity_gradient(dS, A, G, eta_s, eps_dot):
-    """Full velocity gradient (kxx, kxy, kyx, kyy), kappa_ij = du_i/dx_j, on the lattice grid,
-    from one frame's stress fluctuation dS = tau/G - <tau/G> (xx, xy, yy, ...)."""
-    kx, ky, vx, vy = perturbation_velocity_hat(dS, A, G, eta_s)
-    d = lambda k, v: np.fft.ifft2(1j * k * v).real
-    return (eps_dot + d(kx, vx), d(ky, vx), d(kx, vy), -eps_dot + d(ky, vy))
-
-
-def streamfunction(kx, ky, vx, vy):
-    """Perturbation streamfunction psi' on the lattice grid, v = (d psi'/dy, -d psi'/dx):
-    psi'_hat = i (kx vy_hat - ky vx_hat) / |k|^2, with zero mean."""
-    k2 = kx**2 + ky**2
-    k2[0, 0] = 1.0
-    ph = 1j * (kx * vy - ky * vx) / k2
-    ph[0, 0] = 0
-    return np.fft.ifft2(ph).real
+# The physics (velocity from the stress, flow type, invariants) lives in fields_kr; the
+# names are imported here so existing imports from flowtype_kr keep working.
 
 
 def sample_periodic(field, A, X, Y):
@@ -114,30 +119,20 @@ def sample_periodic(field, A, X, Y):
     return map_coordinates(field, [i1, i2], order=3, mode="grid-wrap")
 
 
-def flow_type(kxx, kxy, kyx, kyy):
-    """xi = (|D| - |Omega|) / (|D| + |Omega|) for 2D velocity-gradient components."""
-    dxy = 0.5 * (kxy + kyx)
-    D = np.sqrt(kxx**2 + kyy**2 + 2 * dxy**2)
-    W = np.sqrt(2) * np.abs(0.5 * (kxy - kyx))
-    with np.errstate(invalid="ignore", divide="ignore"):
-        xi = (D - W) / (D + W)
-    return np.where(D + W > 0, xi, 0.0)
-
-
 def frame_fields(frames, lam, f, p, need):
     """Fields for frame f, upsampled spectrally for display: a dict with any of 'stretch'
-    (delta lambda), 'xi', 'speed' (|v|) and 'psi' (psi') named in need, plus 'mean'
-    (<lambda>). Components are upsampled before xi and |v| are formed, as neither is
-    smooth."""
+    (delta lambda), 'xi', 'speed' (|v|), 'psi' (psi') and the invariant panels named in
+    need, plus 'mean' (<lambda>) and the scales the invariant panels print. Components are
+    upsampled before nonlinear combinations are formed, as those are not smooth."""
     dS, A = frames["dC"][f].astype(float), frames["lattice"][f]
     kx, ky, vx, vy = perturbation_velocity_hat(dS, A, p.G, p.eta_s)
     out = {"mean": float(lam[f].mean())}
     if "stretch" in need:
         out["stretch"] = upsample(lam[f] - out["mean"])
-    if "xi" in need:
-        d = lambda k, v: np.fft.ifft2(1j * k * v).real
-        kap = (p.eps_dot + d(kx, vx), d(ky, vx), d(kx, vy), -p.eps_dot + d(ky, vy))
-        out["xi"] = flow_type(*(upsample(k) for k in kap))
+    flow = need & ({"xi"} | set(INVARIANTS))
+    if flow:
+        N = dS.shape[-1]
+        out.update(flow_fields(frames, p, f, flow, N * max(1, math.ceil(192 / N))))
     if "speed" in need:
         ux, uy = (upsample(np.fft.ifft2(v).real) for v in (vx, vy))
         out["speed"] = np.hypot(ux, uy)
@@ -200,6 +195,23 @@ def build(folder, cases, xi_range, panel_names=("stretch", "xi"), streamlines="n
             [0, 0.5, 1],
         ),
     }
+    scaled = lambda label, bar: (label, DIVERGING, Normalize(-1, 1), bar, [-1, 0, 1])
+    specs.update(
+        aniso=scaled("anisotropy  δ(s₁ − s₂) / max", "δΔs / max|δΔs|"),
+        order=scaled("order  δ[(s₁ − s₂)/(s₁ + s₂)] / max", "δS / max|δS|"),
+        # an axis angle is cyclic (+90° and -90° are the same line): cyclic map, fixed range
+        misalign=(
+            "misalignment  χ(S) − χ(D)",
+            plt.get_cmap("twilight_shifted"),
+            Normalize(-90, 90),
+            "angle (degrees)",
+            [-90, -45, 0, 45, 90],
+        ),
+        power_base=scaled("τ′:D₀ = ε̇ N1′  (base flow on τ′)", "τ′:D₀ / max"),
+        power_flow=scaled("τ₀:D′  (perturbation flow on τ₀)", "τ₀:D′ / max"),
+        power_self=scaled("τ′:D′  (self-interaction)", "τ′:D′ / max"),
+        wi=scaled("local Wi_R:  d₁/ε̇ − 1", "(d₁/ε̇ − 1) / max"),
+    )
 
     n, k = len(cases), len(panel_names)
     groups_per_row = 1 if n == 1 or k >= 3 else 2
@@ -349,6 +361,29 @@ def streamline_field(F, A, X, Y, eps_dot, L, streamlines, levels):
     return Z, lv, [1.2 if abs(v) < 1e-12 * M else 0.6 for v in lv], "solid"
 
 
+def panel_note(name, F, peak, p, L):
+    """Scale text printed on a (peak-normalized) panel."""
+    if name == "stretch":
+        return f"⟨λ⟩ = {F['mean']:.4g}, max|δλ| = {peak:.2g}"
+    if name == "speed":
+        return f"max|v| = {peak / (p.eps_dot * L):.2g} ε̇ℓ"
+    if name in ("aniso", "order"):
+        sym = "Δs" if name == "aniso" else "S"
+        return f"⟨{sym}⟩ = {F[name + '_mean']:.4g}, max|δ{sym}| = {peak:.2g}"
+    if name == "misalign":
+        return f"median |angle| = {np.median(np.abs(F['misalign'])):.2g}°"
+    if name.startswith("power"):
+        text = f"max = {peak / F['P0']:.2g} τ₀:D₀"
+        if name == "power_self":
+            text += (
+                f"\n⟨τ′:D′⟩ = {F['self_mean'] / F['P0']:.3g},"
+                f" −2η_s⟨D′:D′⟩ = {F['visc_check'] / F['P0']:.3g}"
+            )
+        return text
+    lo, hi = F["wi_range"]  # wi
+    return f"Wi_R base {F['wi_base']:.3g}, local {lo:.3g}–{hi:.3g}"
+
+
 def draw(panels, data, e, clock, streamlines="none", levels=8):
     """Show every case at the snapshot nearest strain e (or its last one if it stopped)."""
     for c, handles in panels:
@@ -371,12 +406,10 @@ def draw(panels, data, e, clock, streamlines="none", levels=8):
                 h["note"].set_text(f"min ξ = {field.min():.4g}")
             else:
                 peak = float(np.abs(field).max())
-                if h["name"] == "stretch":
-                    text = f"⟨λ⟩ = {F['mean']:.4g}, max|δλ| = {peak:.2g}{stopped}"
-                else:
-                    text = f"max|v| = {peak / (p.eps_dot * L):.2g} ε̇ℓ{stopped}"
+                text = panel_note(h["name"], F, peak, p, L) + stopped
                 h["note"].set_text(text)
-                field = field / peak if peak > 0 else field
+                if h["name"] != "misalign":  # shown in degrees
+                    field = field / peak if peak > 0 else field
             h["tiles"].draw(field, A)
             h["cell"].set_data(*cell_outline(A))
             if streamlines != "none":
@@ -516,7 +549,7 @@ def main(argv=None):
         sp.add_argument(
             "--panels",
             nargs="+",
-            choices=("stretch", "xi", "speed"),
+            choices=("stretch", "xi", "speed") + INVARIANTS,
             default=["stretch", "xi"],
             help="panels per case, in order (default: stretch xi)",
         )

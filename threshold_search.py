@@ -147,6 +147,8 @@ def main(argv=None):
     ap.add_argument("--noise-space", choices=("state", "C"), default=None,
                     help="add the initial noise to the state (default) or to C (see sweep_kr.py)")
     ap.add_argument("--forcing-length", choices=("modes", "extension", "relaxation"), default="modes")
+    ap.add_argument("--init-mode", default=None, metavar="optimal|pair|N1,N2[;M1,M2]",
+                    help="start from optimal lattice modes instead of noise (see sweep_kr.py)")
     ap.add_argument("--sigma-tol", type=float, default=0.01)
     ap.add_argument("--saturation", type=float, default=0.05)
     ap.add_argument("--decay-stop", type=float, default=0.01)

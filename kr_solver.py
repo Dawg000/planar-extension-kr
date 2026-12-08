@@ -42,12 +42,35 @@ definite at high Wi:
   dPsi/dt + v . grad Psi = (Omega Psi - Psi Omega) + 2 B + relax(C) C^-1 + D lap Psi
 with kap_eff = Omega + B + N C^-1 decomposed in the eigenbasis of Psi (see
 log_source). Stress diffusion then acts on Psi rather than on C.
+
+GPU (KRSolver(p, steps, gpu=True))
+----------------------------------
+The spectral state and every field operation live on the GPU through CuPy (imported only
+when gpu=True; needs cupy-cuda12x >= 13.4 for Blackwell cards). Arithmetic stays float64.
+C() and mean_C() always return NumPy arrays on the host. Random noise is drawn with
+NumPy on the host and copied over, so a CPU and a GPU run with the same seeds start
+from the same state and agree to roundoff for as long as the dynamics does not amplify
+the difference.
 """
 
 from dataclasses import dataclass
 from typing import NamedTuple
 
 import numpy as np
+
+
+def array_module(a):
+    """numpy, or cupy for an array that lives on the GPU."""
+    if type(a).__module__.split(".")[0] == "cupy":
+        import cupy
+
+        return cupy
+    return np
+
+
+def to_host(a):
+    """A NumPy copy of a GPU array; NumPy arrays and scalars pass through unchanged."""
+    return a.get() if type(a).__module__.split(".")[0] == "cupy" else a
 
 PHI = (1 + 5**0.5) / 2
 EPS_P = 2 * np.log(PHI)  # Hencky strain per KR period (~0.9624)
@@ -134,12 +157,13 @@ class Params:
 def upper_convected(C, kap):
     """kap C + C kap^T for in-plane kap = (kxx, kxy, kyx, kyy); zz part is 0."""
     kxx, kxy, kyx, kyy = kap
-    return np.stack(
+    xp = array_module(C)
+    return xp.stack(
         [
             2 * (kxx * C[XX] + kxy * C[XY]),
             kxx * C[XY] + kxy * C[YY] + kyx * C[XX] + kyy * C[XY],
             2 * (kyx * C[XY] + kyy * C[YY]),
-            np.zeros_like(C[ZZ]),
+            xp.zeros_like(C[ZZ]),
         ]
     )
 
@@ -187,12 +211,13 @@ def relaxation(C, p):
         raise ValueError(
             "L_max (finite extensibility) is only implemented for rolie_poly"
         )
-    I = np.array([1.0, 0.0, 1.0, 1.0]).reshape((4,) + (1,) * (np.ndim(C) - 1))
+    xp = array_module(C)
+    I = xp.asarray([1.0, 0.0, 1.0, 1.0]).reshape((4,) + (1,) * (xp.ndim(C) - 1))
     B = C - I
     if p.model in ("oldroyd_b", "johnson_segalman"):
         return -B / p.lam
     if p.model == "giesekus":
-        B2 = np.stack(
+        B2 = xp.stack(
             [
                 B[XX] ** 2 + B[XY] ** 2,
                 B[XY] * (B[XX] + B[YY]),
@@ -203,8 +228,8 @@ def relaxation(C, p):
         return -(B + p.alpha * B2) / p.lam
     if p.model == "rolie_poly":
         trC = C[XX] + C[YY] + C[ZZ]
-        stretch = 1 - np.sqrt(3 / trC)
-        reg = np.tanh(
+        stretch = 1 - xp.sqrt(3 / trC)
+        reg = xp.tanh(
             100 * p.lam / (3 * p.tau_R) * stretch
         )  # Regularization term used in our work
         if p.L_max:  # finite extensibility: relax f C - I, retraction sped up by f
@@ -227,34 +252,38 @@ def model_source(C, kap, p):
 # --- log-conformation (Fattal & Kupferman 2004) ----------------------------------
 def _sym2(xx, xy, yy):
     """Stack symmetric 2x2 components into an array of shape (..., 2, 2)."""
-    xx, xy, yy = np.broadcast_arrays(xx, xy, yy)
-    return np.stack([np.stack([xx, xy], -1), np.stack([xy, yy], -1)], -2)
+    xp = array_module(xx)
+    xx, xy, yy = xp.broadcast_arrays(xx, xy, yy)
+    return xp.stack([xp.stack([xx, xy], -1), xp.stack([xy, yy], -1)], -2)
 
 
 def _eigh2(xx, xy, yy):
     """Closed-form eigendecomposition of symmetric 2x2 fields: eigenvalues ascending
     (shape (..., 2)) and eigenvectors as columns of Q (shape (..., 2, 2))."""
-    xx, xy, yy = np.broadcast_arrays(xx, xy, yy)
+    xp = array_module(xx)
+    xx, xy, yy = xp.broadcast_arrays(xx, xy, yy)
     m, h = 0.5 * (xx + yy), 0.5 * (xx - yy)
-    r = np.hypot(h, xy)
-    theta = 0.5 * np.arctan2(xy, h)  # direction of the larger eigenvalue
-    c, s = np.cos(theta), np.sin(theta)
-    Q = np.stack([np.stack([-s, c], -1), np.stack([c, s], -1)], -2)
-    return np.stack([m - r, m + r], -1), Q
+    r = xp.hypot(h, xy)
+    theta = 0.5 * xp.arctan2(xy, h)  # direction of the larger eigenvalue
+    c, s = xp.cos(theta), xp.sin(theta)
+    Q = xp.stack([xp.stack([-s, c], -1), xp.stack([c, s], -1)], -2)
+    return xp.stack([m - r, m + r], -1), Q
 
 
 def log_to_conformation(Psi):
     """C = exp(Psi) for components (xx, xy, yy, zz)."""
+    xp = array_module(Psi)
     psi, Q = _eigh2(Psi[XX], Psi[XY], Psi[YY])
-    C2 = (Q * np.exp(psi)[..., None, :]) @ np.swapaxes(Q, -1, -2)
-    return np.stack([C2[..., 0, 0], C2[..., 0, 1], C2[..., 1, 1], np.exp(Psi[ZZ])])
+    C2 = (Q * xp.exp(psi)[..., None, :]) @ xp.swapaxes(Q, -1, -2)
+    return xp.stack([C2[..., 0, 0], C2[..., 0, 1], C2[..., 1, 1], xp.exp(Psi[ZZ])])
 
 
 def conformation_to_log(C):
     """Psi = log(C) for components (xx, xy, yy, zz); C must be positive definite."""
+    xp = array_module(C)
     lam, Q = _eigh2(C[XX], C[XY], C[YY])
-    P2 = (Q * np.log(lam)[..., None, :]) @ np.swapaxes(Q, -1, -2)
-    return np.stack([P2[..., 0, 0], P2[..., 0, 1], P2[..., 1, 1], np.log(C[ZZ])])
+    P2 = (Q * xp.log(lam)[..., None, :]) @ xp.swapaxes(Q, -1, -2)
+    return xp.stack([P2[..., 0, 0], P2[..., 0, 1], P2[..., 1, 1], xp.log(C[ZZ])])
 
 
 def log_source(Psi, kap, p):
@@ -267,30 +296,31 @@ def log_source(Psi, kap, p):
     The last factor is evaluated as exp(-psi_1) x / expm1(x), x = psi_2 - psi_1,
     which stays finite when the eigenvalues coincide.
     """
+    xp = array_module(Psi)
     psi, Q = _eigh2(Psi[XX], Psi[XY], Psi[YY])
-    lam = np.exp(psi)
-    QT = np.swapaxes(Q, -1, -2)
+    lam = xp.exp(psi)
+    QT = xp.swapaxes(Q, -1, -2)
     C2 = (Q * lam[..., None, :]) @ QT
-    C = np.stack([C2[..., 0, 0], C2[..., 0, 1], C2[..., 1, 1], np.exp(Psi[ZZ])])
+    C = xp.stack([C2[..., 0, 0], C2[..., 0, 1], C2[..., 1, 1], xp.exp(Psi[ZZ])])
 
-    kxx, kxy, kyx, kyy = np.broadcast_arrays(*effective_gradient(kap, p), Psi[XX])[:4]
-    K = QT @ np.stack([np.stack([kxx, kxy], -1), np.stack([kyx, kyy], -1)], -2) @ Q
+    kxx, kxy, kyx, kyy = xp.broadcast_arrays(*effective_gradient(kap, p), Psi[XX])[:4]
+    K = QT @ xp.stack([xp.stack([kxx, kxy], -1), xp.stack([kyx, kyy], -1)], -2) @ Q
     g = relaxation(C, p)
     G = QT @ _sym2(g[XX], g[XY], g[YY]) @ Q
 
     x = psi[..., 1] - psi[..., 0]
-    small = np.abs(x) < 1e-8
-    q = np.exp(-psi[..., 0]) * np.where(
-        small, 1.0, x / np.where(small, 1.0, np.expm1(x))
+    small = xp.abs(x) < 1e-8
+    q = xp.exp(-psi[..., 0]) * xp.where(
+        small, 1.0, x / xp.where(small, 1.0, xp.expm1(x))
     )
     off = (lam[..., 1] * K[..., 0, 1] + lam[..., 0] * K[..., 1, 0]) * q
 
-    dt = np.zeros_like(K)
+    dt = xp.zeros_like(K)
     dt[..., 0, 0] = 2 * K[..., 0, 0] + G[..., 0, 0] / lam[..., 0]
     dt[..., 1, 1] = 2 * K[..., 1, 1] + G[..., 1, 1] / lam[..., 1]
     dt[..., 0, 1] = dt[..., 1, 0] = off
     d = Q @ dt @ QT
-    return np.stack([d[..., 0, 0], d[..., 0, 1], d[..., 1, 1], g[ZZ] / C[ZZ]])
+    return xp.stack([d[..., 0, 0], d[..., 0, 1], d[..., 1, 1], g[ZZ] / C[ZZ]])
 
 
 def homogeneous_rhs(C, p):
@@ -313,26 +343,34 @@ def stokes_velocity_hat(Ch, kx, ky, G, eta_s):
 
 
 class KRSolver:
-    def __init__(self, p: Params, steps_per_period: int):
+    def __init__(self, p: Params, steps_per_period: int, gpu: bool = False):
         if p.model not in MODELS:
             raise ValueError(f"unknown model {p.model!r}; choose from {MODELS}")
+        if gpu:
+            import cupy
+
+            self.xp = cupy
+        else:
+            self.xp = np
+        xp = self.xp
         self.p = p
         self.lat = kr_lattice(p.kr_lattice)
         R_, N = self.lat.R, p.N
         n = np.fft.fftfreq(N, 1.0 / N).astype(int)
-        self.n1, self.n2 = np.meshgrid(n, n, indexing="ij")
+        self.n1, self.n2 = np.meshgrid(n, n, indexing="ij")  # host: noise filters only
         cut = N // 3  # 2/3-rule dealiasing
-        self.keep = (np.abs(self.n1) <= cut) & (np.abs(self.n2) <= cut)
+        keep = (np.abs(self.n1) <= cut) & (np.abs(self.n2) <= cut)
 
         s = 2 * np.pi / p.Lbox  # wavevector components at tau = 0
-        self.kx0 = s * (R_[0, 0] * self.n1 + R_[0, 1] * self.n2)
-        self.ky0 = s * (R_[1, 0] * self.n1 + R_[1, 1] * self.n2)
+        self.kx0 = xp.asarray(s * (R_[0, 0] * self.n1 + R_[0, 1] * self.n2))
+        self.ky0 = xp.asarray(s * (R_[1, 0] * self.n1 + R_[1, 1] * self.n2))
 
         Mt = self.lat.M_inv_T
         m1 = Mt[0, 0] * self.n1 + Mt[0, 1] * self.n2
         m2 = Mt[1, 0] * self.n1 + Mt[1, 1] * self.n2
-        self._src = self.keep & (np.abs(m1) <= cut) & (np.abs(m2) <= cut)
-        self._dst = (m1[self._src] % N, m2[self._src] % N)
+        src = keep & (np.abs(m1) <= cut) & (np.abs(m2) <= cut)
+        self._dst = (xp.asarray(m1[src] % N), xp.asarray(m2[src] % N))
+        self.keep, self._src = xp.asarray(keep), xp.asarray(src)
 
         if p.forcing_amp < 0 or p.forcing_length < 0:
             raise ValueError("forcing_amp and forcing_length must be >= 0")
@@ -349,7 +387,7 @@ class KRSolver:
         self.remap_loss = []  # fraction of fluctuation energy dropped per remap
 
         # Spectral state: C, or Psi = log C when p.log_conformation is set.
-        self.Ch = np.zeros((4, N, N), complex)
+        self.Ch = xp.zeros((4, N, N), complex)
         if not p.log_conformation:
             self.Ch[[XX, YY, ZZ], 0, 0] = N * N  # C = I (Psi = 0 otherwise)
 
@@ -375,17 +413,20 @@ class KRSolver:
 
     # --- fields -----------------------------------------------------------
     def set_C(self, C):
-        self.Ch = np.fft.fft2(conformation_to_log(C) if self.p.log_conformation else C)
+        xp = self.xp
+        C = xp.asarray(C)
+        self.Ch = xp.fft.fft2(conformation_to_log(C) if self.p.log_conformation else C)
         self.Ch[:, ~self.keep] = 0
 
     def C(self):
-        S = np.fft.ifft2(self.Ch).real
-        return log_to_conformation(S) if self.p.log_conformation else S
+        """C on the grid, as a NumPy array (copied to the host when running on a GPU)."""
+        S = self.xp.fft.ifft2(self.Ch).real
+        return to_host(log_to_conformation(S) if self.p.log_conformation else S)
 
     def mean_C(self):
         if self.p.log_conformation:
             return self.C().mean(axis=(1, 2))
-        return self.Ch[:, 0, 0].real / self.p.N**2
+        return to_host(self.Ch[:, 0, 0].real / self.p.N**2)
 
     def velocity_hat(self, Ch, kx, ky):
         return stokes_velocity_hat(Ch, kx, ky, self.p.G, self.p.eta_s)
@@ -398,17 +439,18 @@ class KRSolver:
             return Ch
         C = log_to_conformation(S) if p.log_conformation else S
         if p.L_max:
-            lam2 = np.max(C[XX] + C[YY] + C[ZZ]) / 3
+            lam2 = float(self.xp.max(C[XX] + C[YY] + C[ZZ])) / 3
             if not lam2 < p.L_max**2:
                 raise StretchLimitError(
                     f"chain stretch reached L_max = {p.L_max} at t = {self.t:.6g} "
                     f"(max lambda = {np.sqrt(lam2):.6g}); reduce the time step"
                 )
-        return np.fft.fft2(stress_conformation(C, p))
+        return self.xp.fft.fft2(stress_conformation(C, p))
 
     # --- time stepping ------------------------------------------------------
     def rhs(self, Ch, tau):
-        ifft = lambda f: np.fft.ifft2(f).real
+        xp = self.xp
+        ifft = lambda f: xp.fft.ifft2(f).real
         kx, ky = self.wavevectors(tau)
         S = ifft(Ch)  # C, or Psi in log mode
         log = self.p.log_conformation
@@ -423,7 +465,7 @@ class KRSolver:
         )
         adv = vx * ifft(1j * kx * Ch) + vy * ifft(1j * ky * Ch)
         source = log_source(S, kap, self.p) if log else model_source(S, kap, self.p)
-        out = np.fft.fft2(source - adv)
+        out = xp.fft.fft2(source - adv)
         out[:, ~self.keep] = 0
         return out
 
@@ -436,7 +478,7 @@ class KRSolver:
             self.kx0**2 * (np.exp(-2 * ed * a) - np.exp(-2 * ed * b))
             + self.ky0**2 * (np.exp(2 * ed * b) - np.exp(2 * ed * a))
         ) / (2 * ed)
-        self.Ch *= np.exp(-self.p.D * integral)
+        self.Ch *= self.xp.exp(-self.p.D * integral)
 
     def step(self):
         """One Strang step (half diffusion, SSP-RK3, half diffusion), the remap if the period
@@ -487,50 +529,67 @@ class KRSolver:
             self._forcing_rng, p.forcing_nmax, p.forcing_length or None
         )
         expected_rms = (
-            np.sqrt(np.sum(filt**2)) / p.N
+            np.sqrt(float(self.xp.sum(filt**2))) / p.N
         )  # per component, over realizations
         self.Ch[:3] += (p.forcing_amp * np.sqrt(self.dt) / expected_rms) * noise
 
     def _remap(self):
+        xp = self.xp
         old = self.Ch
         fluct = self.keep.copy()
         fluct[0, 0] = False
-        total = np.sum(np.abs(old[:, fluct]) ** 2)
-        lost = np.sum(np.abs(old[:, self.keep & ~self._src]) ** 2)
+        total = float(xp.sum(xp.abs(old[:, fluct]) ** 2))
+        lost = float(xp.sum(xp.abs(old[:, self.keep & ~self._src]) ** 2))
         self.remap_loss.append(lost / total if total > 0 else 0.0)
 
-        self.Ch = np.zeros_like(old)
+        self.Ch = xp.zeros_like(old)
         self.Ch[:, self._dst[0], self._dst[1]] = old[:, self._src]
         self.tau = 0.0
         self._step_in_period = 0
 
-    def perturb(self, amp, nmax=4, seed=0, smooth_length=None):
+    def perturb(self, amp, nmax=4, seed=0, smooth_length=None, in_C=False):
         """Add random real noise of peak amplitude amp to the xx, xy, yy components of
-        the state (C, or Psi = log C in log mode).
+        the state (C, or Psi = log C in log mode). With in_C=True the noise is added to C
+        in either mode (in log mode: C = exp(Psi) + noise, then Psi = log C), so runs with
+        and without log conformation start from the same perturbation of C.
 
         smooth_length=None: white noise restricted to lattice modes |n| <= nmax.
         smooth_length=l:    white noise over all resolved modes, smoothed by a Gaussian of
                             width l in physical space (multiplier exp(-|k|^2 l^2 / 2) with k
                             the current physical wavevector); nmax is not used.
         """
+        xp = self.xp
         noise, _ = self._noise_field(np.random.default_rng(seed), nmax, smooth_length)
-        noise *= amp / np.abs(np.fft.ifft2(noise).real).max()
-        self.Ch[:3] += noise
+        noise *= amp / float(xp.abs(xp.fft.ifft2(noise).real).max())
+        if in_C and self.p.log_conformation:
+            C = self.C()
+            C[:3] += to_host(xp.fft.ifft2(noise).real)
+            lo = np.min(_eigh2(C[XX], C[XY], C[YY])[0][..., 0])
+            if not lo > 0:
+                raise ValueError(
+                    f"initial noise amp={amp:g} makes C non-positive-definite (smallest "
+                    f"eigenvalue {lo:.3g}), so log C is undefined: lower amp"
+                )
+            self.set_C(C)
+        else:
+            self.Ch[:3] += noise
 
     def _noise_field(self, rng, nmax, smooth_length):
         """Spectral white noise (3 components) passed through a filter; returns the noise
         and the real filter (zero at k = 0 and outside the dealiased set)."""
-        N = self.p.N
-        noise = np.fft.fft2(rng.standard_normal((3, N, N)))
+        xp, N = self.xp, self.p.N
+        # drawn on the host, so CPU and GPU runs see the same random numbers
+        noise = xp.fft.fft2(xp.asarray(rng.standard_normal((3, N, N))))
         if smooth_length is None:
             filt = ((np.abs(self.n1) <= nmax) & (np.abs(self.n2) <= nmax)).astype(float)
+            filt = xp.asarray(filt)
         else:
             if smooth_length <= 0:
                 raise ValueError("smooth_length must be positive")
             kx, ky = self.wavevectors(self.tau)
-            filt = np.exp(-0.5 * (kx**2 + ky**2) * smooth_length**2) * self.keep
+            filt = xp.exp(-0.5 * (kx**2 + ky**2) * smooth_length**2) * self.keep
         filt[0, 0] = 0
-        if filt.max() < 1e-12:
+        if float(filt.max()) < 1e-12:
             raise ValueError(
                 "smoothing removed all resolved modes; smooth_length is too "
                 "large for the cell"
